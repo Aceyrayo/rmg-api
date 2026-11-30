@@ -155,6 +155,9 @@ async def send_verification_email(email: str, code: str, name: str):
 app = FastAPI()
 
 # --- PYDANTIC MODELS ---
+class PasswordVerify(BaseModel):
+        password: str
+
 class ContactForm(BaseModel):
     name: str
     email: str
@@ -335,6 +338,23 @@ def change_password(data: PasswordUpdate, current_user: UserDB = Depends(get_cur
         user.hashed_password = get_password_hash(data.new_password)
         db.commit()
         return {"message": "Password updated successfully!"}
+    finally:
+        db.close()
+
+  
+
+@app.post("/api/verify-password")
+def verify_account_password(data: PasswordVerify, current_user: UserDB = Depends(get_current_user)):
+    db = SessionLocal()
+    try:
+        user = db.query(UserDB).filter(UserDB.id == current_user.id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+            
+        if not verify_password(data.password, user.hashed_password):
+            raise HTTPException(status_code=400, detail="Incorrect password")
+            
+        return {"message": "Password verified"}
     finally:
         db.close()
 
