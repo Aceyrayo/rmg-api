@@ -13,11 +13,6 @@ import time
 import os
 import httpx
 from html import escape
-from vaultbank_api import router as bank_router
-
-
-
-
 
 # 1. SETUP DATABASE
 SQLALCHEMY_DATABASE_URL = "sqlite:///./rmg_database.db"
@@ -1464,7 +1459,9 @@ from bizmanager_api import router as biz_router
 app.include_router(biz_router)
 
 
-# ======================= RMG VAULTBANK (bank management product) =======================
+# ======================= SAVANNABANK (core banking product) =======================
+# bank_api.py must sit next to this file. Set BANK_MODE=live on Render only when you are ready for real money.
+from bank_api import router as bank_router
 app.include_router(bank_router)
 
 
@@ -1475,7 +1472,3 @@ ALLOWED = ["http://localhost:4321", "http://127.0.0.1:4321", "https://rmg-site.v
           [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED, allow_origin_regex=r"https://.*\.vercel\.app",
                    allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
-
-
-
-

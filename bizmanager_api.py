@@ -1080,3 +1080,165 @@ def admin_workspace_ledger(ws_id: int, limit: int = 100, admin: UserDB = Depends
         "sales": [sale_out(s) for s in sales],
         "expenses": [exp_out(e) for e in expenses],
     }
+
+# ------------------------------------------------------------------ REPORT CENTER: detailed daily / monthly / line-level reports
+REPORT_TITLES = {
+    "daily": "Daily summary", "monthly": "Monthly summary", "transactions": "All transactions", "items": "Items sold (line by line)",
+    "products": "Product performance", "customers": "Customer summary", "payments": "Payments received", "expenses": "Expenses ledger",
+    "stock": "Stock movements", "tax": "Sales tax report",
+}
+
+def _col(key, label, kind="text", total=False):
+    return {"key": key, "label": label, "type": kind, "sum": total}
+
+def _lines(s):
+    return json.loads(s.items or "[]")
+
+def _day_stats(live, exps, pays, start, end):
+    d = {k: {"docs": 0, "subtotal": 0.0, "discount": 0.0, "tax": 0.0, "total": 0.0, "cogs": 0.0, "expenses": 0.0, "received": 0.0} for k in day_range(start, end)}
+    for s in live:
+        a = d.get(s.date)
+        if a is None:
+            continue
+        a["docs"] += 1; a["subtotal"] += s.subtotal; a["discount"] += s.discount; a["tax"] += s.tax; a["total"] += s.total
+        a["cogs"] += sum(l.get("qty", 0) * l.get("cost", 0) for l in _lines(s))
+    for e in exps:
+        if e.date in d:
+            d[e.date]["expenses"] += e.amount
+    for p in pays:
+        if p.date in d:
+            d[p.date]["received"] += p.amount
+    return d
+
+def _period_row(a, extra):
+    revenue = a["total"] - a["tax"]; gross = revenue - a["cogs"]
+    return {**extra, "docs": int(a["docs"]), "subtotal": r2(a["subtotal"]), "discount": r2(a["discount"]), "revenue": r2(revenue), "tax": r2(a["tax"]),
+            "total": r2(a["total"]), "cogs": r2(a["cogs"]), "gross": r2(gross), "expenses": r2(a["expenses"]), "net": r2(gross - a["expenses"]), "received": r2(a["received"])}
+
+def build_detail(kind, sales_all, exps, pays, sale_map, users, prods, moves, start, end, hide_empty=False):
+    """Pure function: turns already-loaded records into {summary, columns, rows, totals, breakdowns}. Easy to test."""
+    live = [s for s in sales_all if s.status != "Void"]
+    pv = profit_view(live, exps)
+    received = r2(sum(p.amount for p in pays))
+    summary = [
+        {"label": "Documents (excl. void)", "value": len(live), "type": "number"}, {"label": "Net revenue (excl. tax)", "value": pv["revenue"], "type": "money"},
+        {"label": "Sales tax collected", "value": pv["tax"], "type": "money"}, {"label": "Cost of goods sold", "value": pv["cogs"], "type": "money"},
+        {"label": "Gross profit", "value": pv["gross"], "type": "money"}, {"label": "Expenses", "value": pv["expenses"], "type": "money"},
+        {"label": "Net profit", "value": pv["net"], "type": "money"}, {"label": "Payments received", "value": received, "type": "money"},
+        {"label": "Still owing on these documents", "value": r2(sum(max(s.total - s.paid, 0) for s in live)), "type": "money"},
+        {"label": "Voided documents", "value": len(sales_all) - len(live), "type": "number"},
+    ]
+    cols, rows, breakdowns = [], [], []
+    money_cols = lambda: [_col("subtotal", "Subtotal", "money", True), _col("discount", "Discount", "money", True), _col("revenue", "Net revenue", "money", True),
+                          _col("tax", "Tax", "money", True), _col("total", "Total", "money", True), _col("cogs", "Cost of goods", "money", True),
+                          _col("gross", "Gross profit", "money", True), _col("expenses", "Expenses", "money", True), _col("net", "Net profit", "money", True),
+                          _col("received", "Payments in", "money", True)]
+    if kind in ("daily", "monthly"):
+        d = _day_stats(live, exps, pays, start, end)
+        if kind == "daily":
+            cols = [_col("date", "Date"), _col("day", "Day"), _col("docs", "Docs", "number", True)] + money_cols()
+            for k, a in d.items():
+                if hide_empty and not (a["docs"] or a["expenses"] or a["received"]):
+                    continue
+                rows.append(_period_row(a, {"date": k, "day": datetime.strptime(k, "%Y-%m-%d").strftime("%a")}))
+        else:
+            agg = defaultdict(lambda: defaultdict(float))
+            for k, a in d.items():
+                for f, v in a.items():
+                    agg[k[:7]][f] += v
+            cols = [_col("month", "Month"), _col("docs", "Docs", "number", True)] + money_cols()
+            rows = [_period_row(agg[m], {"month": m}) for m in sorted(agg)]
+    elif kind == "transactions":
+        cols = [_col("date", "Date"), _col("number", "Number"), _col("kind", "Type"), _col("customer", "Customer"), _col("cashier", "Cashier"), _col("lines", "Items", "number", True),
+                _col("subtotal", "Subtotal", "money", True), _col("discount", "Discount", "money", True), _col("tax", "Tax", "money", True), _col("total", "Total", "money", True),
+                _col("paid", "Paid", "money", True), _col("balance", "Balance", "money", True), _col("method", "Method"), _col("status", "Status")]
+        for s in sales_all:
+            rows.append({"date": s.date, "number": s.number, "kind": "Invoice" if s.kind == "invoice" else "Receipt", "customer": s.customer_name or "Walk-in", "cashier": users.get(s.created_by, ""),
+                         "lines": len(_lines(s)), "subtotal": r2(s.subtotal), "discount": r2(s.discount), "tax": r2(s.tax), "total": r2(s.total), "paid": r2(s.paid),
+                         "balance": r2(max(s.total - s.paid, 0)) if s.status != "Void" else 0, "method": s.method, "status": s.status, "_void": s.status == "Void"})
+        breakdowns.append({"title": "By document type", "rows": [["Receipts (sales)", r2(sum(s.total for s in live if s.kind == "sale")), "money"], ["Invoices", r2(sum(s.total for s in live if s.kind == "invoice")), "money"]]})
+    elif kind == "items":
+        cols = [_col("date", "Date"), _col("number", "Document"), _col("customer", "Customer"), _col("product", "Product"), _col("sku", "SKU"), _col("qty", "Qty", "number", True),
+                _col("price", "Unit price", "money"), _col("total", "Line total", "money", True), _col("cost", "Unit cost", "money"), _col("line_cost", "Line cost", "money", True), _col("profit", "Line profit", "money", True)]
+        for s in live:
+            for l in _lines(s):
+                lc = l.get("qty", 0) * l.get("cost", 0)
+                rows.append({"date": s.date, "number": s.number, "customer": s.customer_name or "Walk-in", "product": l["name"], "sku": l.get("sku", ""), "qty": l["qty"], "price": r2(l["price"]),
+                             "total": r2(l["total"]), "cost": r2(l.get("cost", 0)), "line_cost": r2(lc), "profit": r2(l["total"] - lc)})
+    elif kind == "products":
+        cols = [_col("product", "Product"), _col("sku", "SKU"), _col("qty", "Units sold", "number", True), _col("revenue", "Revenue", "money", True), _col("cost", "Cost", "money", True),
+                _col("profit", "Profit", "money", True), _col("margin", "Margin", "pct"), _col("stock", "In stock now", "number")]
+        agg = {}
+        for s in live:
+            for l in _lines(s):
+                a = agg.setdefault((l.get("product_id"), l["name"]), {"sku": l.get("sku", ""), "qty": 0.0, "revenue": 0.0, "cost": 0.0})
+                a["qty"] += l["qty"]; a["revenue"] += l["total"]; a["cost"] += l["qty"] * l.get("cost", 0)
+        for (pid, name), a in sorted(agg.items(), key=lambda kv: -kv[1]["revenue"]):
+            p = prods.get(pid)
+            rows.append({"product": name, "sku": a["sku"], "qty": r2(a["qty"]), "revenue": r2(a["revenue"]), "cost": r2(a["cost"]), "profit": r2(a["revenue"] - a["cost"]),
+                         "margin": r2((a["revenue"] - a["cost"]) / a["revenue"] * 100) if a["revenue"] else 0, "stock": p.stock if p else ""})
+    elif kind == "customers":
+        cols = [_col("customer", "Customer"), _col("docs", "Documents", "number", True), _col("billed", "Total billed", "money", True), _col("paid", "Paid", "money", True),
+                _col("balance", "Balance owing", "money", True), _col("last", "Last purchase")]
+        agg = {}
+        for s in live:
+            a = agg.setdefault(s.customer_name or "Walk-in customers", {"docs": 0, "billed": 0.0, "paid": 0.0, "balance": 0.0, "last": ""})
+            a["docs"] += 1; a["billed"] += s.total; a["paid"] += s.paid; a["balance"] += max(s.total - s.paid, 0); a["last"] = max(a["last"], s.date)
+        rows = [{"customer": k, "docs": a["docs"], "billed": r2(a["billed"]), "paid": r2(a["paid"]), "balance": r2(a["balance"]), "last": a["last"]} for k, a in sorted(agg.items(), key=lambda kv: -kv[1]["billed"])]
+    elif kind == "payments":
+        cols = [_col("date", "Date"), _col("number", "Document"), _col("customer", "Customer"), _col("method", "Method"), _col("amount", "Amount", "money", True), _col("note", "Note")]
+        by = defaultdict(float)
+        for p in pays:
+            s = sale_map.get(p.sale_id)
+            rows.append({"date": p.date, "number": s.number if s else "", "customer": (s.customer_name if s else "") or "Walk-in", "method": p.method, "amount": r2(p.amount), "note": p.note or ""})
+            by[p.method] += p.amount
+        breakdowns.append({"title": "By payment method", "rows": [[k, r2(v), "money"] for k, v in sorted(by.items(), key=lambda kv: -kv[1])]})
+    elif kind == "expenses":
+        cols = [_col("date", "Date"), _col("category", "Category"), _col("vendor", "Paid to"), _col("description", "Description"), _col("amount", "Amount", "money", True), _col("by", "Recorded by")]
+        by = defaultdict(float)
+        for e in exps:
+            rows.append({"date": e.date, "category": e.category, "vendor": e.vendor, "description": e.description, "amount": r2(e.amount), "by": users.get(e.created_by, "")})
+            by[e.category] += e.amount
+        breakdowns.append({"title": "By category", "rows": [[k, r2(v), "money"] for k, v in sorted(by.items(), key=lambda kv: -kv[1])]})
+    elif kind == "stock":
+        cols = [_col("when", "When"), _col("product", "Product"), _col("sku", "SKU"), _col("change", "Change", "number", True), _col("reason", "Reason"), _col("ref", "Reference"), _col("balance", "Balance after", "number")]
+        for m in moves:
+            p = prods.get(m.product_id)
+            rows.append({"when": (m.created_at or "")[:16], "product": p.name if p else "(deleted product)", "sku": p.sku if p else "", "change": m.delta, "reason": m.reason, "ref": m.ref or "", "balance": m.balance})
+        breakdowns.append({"title": "Units moved", "rows": [["Units in", r2(sum(m.delta for m in moves if m.delta > 0)), "number"], ["Units out", r2(sum(-m.delta for m in moves if m.delta < 0)), "number"]]})
+    elif kind == "tax":
+        cols = [_col("date", "Date"), _col("number", "Document"), _col("customer", "Customer"), _col("taxable", "Taxable amount", "money", True), _col("rate", "Rate", "pct"), _col("tax", "Tax", "money", True), _col("total", "Total", "money", True)]
+        for s in live:
+            taxable = s.subtotal - s.discount
+            rows.append({"date": s.date, "number": s.number, "customer": s.customer_name or "Walk-in", "taxable": r2(taxable), "rate": r2(s.tax / taxable * 100) if taxable else 0, "tax": r2(s.tax), "total": r2(s.total)})
+    truncated = len(rows) > 5000
+    rows = rows[:5000]
+    totals = {c["key"]: r2(sum(r[c["key"]] for r in rows if not r.get("_void"))) for c in cols if c["sum"]}
+    return {"summary": summary, "columns": cols, "rows": rows, "totals": totals, "breakdowns": breakdowns, "truncated": truncated}
+
+@router.get("/{ws_id}/reports/detail")
+def report_detail(ws_id: int, kind: str, date_from: str = "", date_to: str = "", hide_empty: bool = False,
+                  user: UserDB = Depends(get_current_user), db=Depends(get_db)):
+    ws, _ = access(db, ws_id, user, "finance")
+    if kind not in REPORT_TITLES:
+        bad("Unknown report type.")
+    end = ds(date_to, today_utc()); start = ds(date_from, end[:8] + "01")
+    if start > end:
+        bad("The start date is after the end date.")
+    if (datetime.strptime(end, "%Y-%m-%d") - datetime.strptime(start, "%Y-%m-%d")).days > 731:
+        bad("Choose a range of up to two years.")
+    sales = db.query(BizSale).filter(BizSale.ws_id == ws_id, BizSale.date >= start, BizSale.date <= end).order_by(BizSale.date, BizSale.id).all()
+    exps = db.query(BizExpense).filter(BizExpense.ws_id == ws_id, BizExpense.date >= start, BizExpense.date <= end).order_by(BizExpense.date, BizExpense.id).all()
+    pays = db.query(BizPayment).filter(BizPayment.ws_id == ws_id, BizPayment.date >= start, BizPayment.date <= end).order_by(BizPayment.date, BizPayment.id).all()
+    moves = []
+    if kind == "stock":
+        moves = [m for m in db.query(BizStock).filter(BizStock.ws_id == ws_id).order_by(BizStock.id).all() if start <= (m.created_at or "")[:10] <= end]
+    sale_ids = {p.sale_id for p in pays}
+    sale_map = {s.id: s for s in db.query(BizSale).filter(BizSale.ws_id == ws_id, BizSale.id.in_(sale_ids)).all()} if sale_ids else {}
+    uids = {s.created_by for s in sales} | {e.created_by for e in exps}
+    users = {u.id: (f"{u.first_name or ''} {u.last_name or ''}".strip() or u.username) for u in db.query(UserDB).filter(UserDB.id.in_([i for i in uids if i])).all()} if uids else {}
+    prods = {p.id: p for p in db.query(BizProduct).filter(BizProduct.ws_id == ws_id).all()}
+    out = build_detail(kind, sales, exps, pays, sale_map, users, prods, moves, start, end, hide_empty)
+    out.update({"type": kind, "title": REPORT_TITLES[kind], "from": start, "to": end, "generated": now_str() + " UTC",
+                "business": {"name": ws.name, "currency": ws.currency, "address": ws.address, "phone": ws.phone, "email": ws.email}})
+    return out
