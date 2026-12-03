@@ -16,7 +16,7 @@ from html import escape
 
 # 1. SETUP DATABASE
 SQLALCHEMY_DATABASE_URL = "sqlite:///./rmg_database.db"
-    
+
 engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -146,7 +146,7 @@ async def send_verification_email(email: str, code: str, name: str):
                 "html": html_content
             }
         )
-        
+
         if response.status_code != 200:
             print(f"Failed to send email: {response.text}")
             raise HTTPException(status_code=500, detail="Failed to send verification email")
@@ -220,15 +220,15 @@ async def register_user(user: UserRegister):
             raise HTTPException(status_code=400, detail="Username already registered")
         if db.query(UserDB).filter(UserDB.email == user.email).first():
             raise HTTPException(status_code=400, detail="Email already registered")
-        
+
         if len(user.password) < 8:
             raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
         hashed_pw = get_password_hash(user.password)
         code = str(secrets.randbelow(900000) + 100000)
-        
+
         new_user = UserDB(
-            username=user.username, 
-            hashed_password=hashed_pw, 
+            username=user.username,
+            hashed_password=hashed_pw,
             role="client",
             first_name=user.first_name,
             last_name=user.last_name,
@@ -257,14 +257,14 @@ def verify_email(data: VerifyEmail):
             raise HTTPException(status_code=404, detail="User not found")
         if user.is_verified:
             return {"message": "Account already verified. You can log in."}
-        
+
         vkey = f"vf:{data.email.lower()}"
         if not rate_ok(vkey, 8, 900):
             raise HTTPException(status_code=429, detail="Too many attempts. Please wait 15 minutes or request a new code.")
         if user.verification_code != data.code:
             rate_hit(vkey)
             raise HTTPException(status_code=400, detail="Invalid verification code")
-        
+
         user.is_verified = True
         user.verification_code = None
         db.commit()
@@ -284,19 +284,19 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
             rate_hit(lkey)
             audit(db, form_data.username, "LOGIN_FAILED", client_ip(request))
             raise HTTPException(status_code=400, detail="Incorrect username or password")
-        
+
         if not user.is_verified:
             raise HTTPException(status_code=403, detail="Please verify your email address before logging in.")
-        
+
         access_token = create_access_token(data={"sub": user.username, "role": user.role})
         audit(db, user.username, "LOGIN", client_ip(request))
-        
+
         return {
-            "access_token": access_token, 
-            "token_type": "bearer", 
-            "role": user.role, 
+            "access_token": access_token,
+            "token_type": "bearer",
+            "role": user.role,
             "first_name": user.first_name,
-            "email": user.email 
+            "email": user.email
         }
     finally:
         db.close()
@@ -341,7 +341,7 @@ def change_password(data: PasswordUpdate, current_user: UserDB = Depends(get_cur
     finally:
         db.close()
 
-  
+
 
 @app.post("/api/verify-password")
 def verify_account_password(data: PasswordVerify, current_user: UserDB = Depends(get_current_user)):
@@ -350,10 +350,10 @@ def verify_account_password(data: PasswordVerify, current_user: UserDB = Depends
         user = db.query(UserDB).filter(UserDB.id == current_user.id).first()
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
-            
+
         if not verify_password(data.password, user.hashed_password):
             raise HTTPException(status_code=400, detail="Incorrect password")
-            
+
         return {"message": "Password verified"}
     finally:
         db.close()
@@ -432,7 +432,7 @@ def setup_admin():
         hashed_pw = get_password_hash(admin_pw)
         new_admin = UserDB(
             username="admin", hashed_password=hashed_pw, role="admin",
-            first_name="System", last_name="Admin", 
+            first_name="System", last_name="Admin",
             email="admin@rmgtechnologies.com", phone="+1 555 000 0000",
             company_name="RMG", job_title="Administrator",
             is_verified=True
@@ -815,7 +815,7 @@ def admin_routes(admin: UserDB = Depends(require_admin)):
         prefix = path.split("{")[0]
         for m in sorted(rt.methods - {"HEAD", "OPTIONS"}):
             hits = [r for r in REQ_LOG if r["method"] == m and (r["path"] == path or ("{" in path and r["path"].startswith(prefix)))]
-            out.append({"method": m, "path": path, "scope": "Admin" if path.startswith("/api/admin") or path in ("/api/messages",) else "Public / User",
+            out.append({"method": m, "path": path, "scope": "Admin" if path.startswith("/api/admin") or path in (("/api/messages" if False else None) or "/api/messages") else "Public / User",
                         "calls": len(hits), "errors": sum(1 for r in hits if r["status"] >= 400),
                         "avg_ms": round(sum(r["ms"] for r in hits) / len(hits)) if hits else 0})
     return out
@@ -1483,6 +1483,13 @@ app.include_router(biz_router)
 # bank_api.py must sit next to this file. Set BANK_MODE=live on Render only when you are ready for real money.
 from bank_api import router as bank_router
 app.include_router(bank_router)
+
+
+# ======================= GAMING (ReezGames / ClutchCo) =======================
+# games_api.py must sit next to this file. Handles scores, leaderboards and studio feedback.
+from games_api import router as games_router
+app.include_router(games_router)
+Base.metadata.create_all(bind=engine)   # create game_scores / studio_feedback tables on boot
 
 
 # ======================= CORS (must be added LAST so it is the outermost middleware) =======================
