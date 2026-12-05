@@ -6,6 +6,7 @@ from html import escape
 import hmac
 import ipaddress
 import json
+import mimetypes
 import os
 import random
 import secrets
@@ -13,10 +14,22 @@ import socket
 import time
 from typing import List, Optional
 from urllib.parse import urlparse
+import uuid
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 import httpx
@@ -53,6 +66,85 @@ engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=Tr
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
+# 1B. SETUP SUPABASE STORAGE (Private vault-files bucket)
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = (
+    os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    or os.getenv("SUPABASE_SECRET_KEY")
+    or ""
+).strip()
+VAULT_BUCKET = (os.getenv("SUPABASE_VAULT_BUCKET") or "vault-files").strip()
+MAX_VAULT_BYTES = 2_500_000  # 2.5 MB
+
+
+def _require_storage_config():
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Vault storage is not configured (missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY)",
+        )
+
+
+def _storage_headers(content_type: str = "application/octet-stream") -> dict:
+    return {
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Content-Type": content_type,
+    }
+
+
+def _vault_object_path(user_id: int, filename: str) -> str:
+    safe_name = os.path.basename(filename or "file.bin").replace(" ", "_")[:100]
+    return f"user_{user_id}/{uuid.uuid4().hex}_{safe_name}"
+
+
+async def upload_to_vault_bucket(object_path: str, content: bytes, content_type: str):
+    _require_storage_config()
+    url = f"{SUPABASE_URL}/storage/v1/object/{VAULT_BUCKET}/{object_path}"
+    async with httpx.AsyncClient(timeout=20) as client:
+        resp = await client.post(
+            url,
+            headers={**_storage_headers(content_type), "x-upsert": "false"},
+            content=content,
+        )
+    if resp.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail=f"Vault upload failed: {resp.text[:200]}")
+
+
+async def download_from_vault_bucket(object_path: str) -> bytes:
+    _require_storage_config()
+    url = f"{SUPABASE_URL}/storage/v1/object/authenticated/{VAULT_BUCKET}/{object_path}"
+    async with httpx.AsyncClient(timeout=20) as client:
+        resp = await client.get(
+            url,
+            headers={
+                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                "apikey": SUPABASE_SERVICE_ROLE_KEY,
+            },
+        )
+    if resp.status_code != 200:
+        raise HTTPException(status_code=502, detail="Failed to retrieve file from vault bucket")
+    return resp.content
+
+
+async def delete_from_vault_bucket(object_path: str):
+    _require_storage_config()
+    url = f"{SUPABASE_URL}/storage/v1/object/{VAULT_BUCKET}"
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.request(
+            "DELETE",
+            url,
+            headers={
+                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                "apikey": SUPABASE_SERVICE_ROLE_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"prefixes": [object_path]},
+        )
+    if resp.status_code not in (200, 204):
+        raise HTTPException(status_code=502, detail="Failed to delete file from vault bucket")
+
+
 # 2. DEFINE TABLES
 class MessageDB(Base):
     __tablename__ = "messages"
@@ -60,6 +152,7 @@ class MessageDB(Base):
     name = Column(String)
     email = Column(String)
     message = Column(String)
+
 
 class UserDB(Base):
     __tablename__ = "users"
@@ -76,6 +169,7 @@ class UserDB(Base):
     is_verified = Column(Boolean, default=False)
     verification_code = Column(String, nullable=True)
 
+
 class TicketDB(Base):
     __tablename__ = "tickets"
     id = Column(Integer, primary_key=True, index=True)
@@ -86,6 +180,7 @@ class TicketDB(Base):
     status = Column(String, default="Open")
     created_at = Column(String)
 
+
 class InvoiceDB(Base):
     __tablename__ = "invoices"
     id = Column(Integer, primary_key=True, index=True)
@@ -93,6 +188,7 @@ class InvoiceDB(Base):
     invoice_number = Column(String)
     amount = Column(String)
     date = Column(String)
+
 
 class AuditDB(Base):
     __tablename__ = "audit_log"
@@ -102,27 +198,32 @@ class AuditDB(Base):
     detail = Column(String)
     created_at = Column(String)
 
+
 Base.metadata.create_all(bind=engine)
 
 # 3. SETUP SECURITY
 SECRET_KEY = os.getenv("SECRET_KEY", "super-secret-rmg-key-change-this-later")  # set SECRET_KEY in Render env
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 # 24 hours
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/login")
 
+
 def verify_password(plain_password, hashed_password):
     return pwd_context.verify(plain_password, hashed_password)
 
+
 def get_password_hash(password):
     return pwd_context.hash(password)
+
 
 def create_access_token(data: dict):
     to_encode = data.copy()
     expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire, "iat": int(time.time())})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
 
 def get_current_user(request: Request, token: str = Depends(oauth2_scheme)):
     credentials_exception = HTTPException(status_code=401, detail="Could not validate credentials")
@@ -150,8 +251,10 @@ def get_current_user(request: Request, token: str = Depends(oauth2_scheme)):
             raise HTTPException(status_code=401, detail="Session expired")
     return user
 
+
 # 4. SETUP EMAIL (Resend API)
 RESEND_API_KEY = os.getenv("RESEND_API_KEY")
+
 
 async def send_verification_email(email: str, code: str, name: str):
     html_content = f"""
@@ -183,17 +286,21 @@ async def send_verification_email(email: str, code: str, name: str):
             print(f"Failed to send email: {response.text}")
             raise HTTPException(status_code=500, detail="Failed to send verification email")
 
+
 # 5. SETUP API
 app = FastAPI()
 
+
 # --- PYDANTIC MODELS ---
 class PasswordVerify(BaseModel):
-        password: str
+    password: str
+
 
 class ContactForm(BaseModel):
     name: str
     email: str
     message: str
+
 
 class UserRegister(BaseModel):
     first_name: str
@@ -205,9 +312,11 @@ class UserRegister(BaseModel):
     username: str
     password: str
 
+
 class VerifyEmail(BaseModel):
     email: EmailStr
     code: str
+
 
 class ProfileUpdate(BaseModel):
     first_name: str
@@ -216,22 +325,27 @@ class ProfileUpdate(BaseModel):
     company_name: str
     job_title: str
 
+
 class PasswordUpdate(BaseModel):
     old_password: str
     new_password: str
 
+
 class DeleteAccountRequest(BaseModel):
     password: str
+
 
 class TicketCreate(BaseModel):
     subject: str
     category: str
     description: str
 
+
 # --- ROUTES ---
 @app.get("/")
 def read_root():
     return {"message": "RMG API is running perfectly."}
+
 
 @app.post("/api/contact")
 def handle_contact(form: ContactForm):
@@ -243,6 +357,7 @@ def handle_contact(form: ContactForm):
         return {"status": "success", "message": "Message saved!"}
     finally:
         db.close()
+
 
 @app.post("/api/register")
 async def register_user(user: UserRegister):
@@ -280,6 +395,7 @@ async def register_user(user: UserRegister):
     finally:
         db.close()
 
+
 @app.post("/api/verify-email")
 def verify_email(data: VerifyEmail):
     db = SessionLocal()
@@ -303,6 +419,7 @@ def verify_email(data: VerifyEmail):
         return {"message": "Account verified successfully!"}
     finally:
         db.close()
+
 
 @app.post("/api/login")
 def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
@@ -333,6 +450,7 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
     finally:
         db.close()
 
+
 # --- PROFILE ROUTES ---
 @app.get("/api/profile")
 def get_profile(current_user: UserDB = Depends(get_current_user)):
@@ -344,6 +462,7 @@ def get_profile(current_user: UserDB = Depends(get_current_user)):
         "company_name": current_user.company_name,
         "job_title": current_user.job_title
     }
+
 
 @app.put("/api/profile")
 def update_profile(profile: ProfileUpdate, current_user: UserDB = Depends(get_current_user)):
@@ -360,6 +479,7 @@ def update_profile(profile: ProfileUpdate, current_user: UserDB = Depends(get_cu
     finally:
         db.close()
 
+
 @app.put("/api/change-password")
 def change_password(data: PasswordUpdate, current_user: UserDB = Depends(get_current_user)):
     db = SessionLocal()
@@ -372,7 +492,6 @@ def change_password(data: PasswordUpdate, current_user: UserDB = Depends(get_cur
         return {"message": "Password updated successfully!"}
     finally:
         db.close()
-
 
 
 @app.post("/api/verify-password")
@@ -390,6 +509,7 @@ def verify_account_password(data: PasswordVerify, current_user: UserDB = Depends
     finally:
         db.close()
 
+
 @app.delete("/api/profile")
 def delete_profile(data: DeleteAccountRequest, current_user: UserDB = Depends(get_current_user)):
     db = SessionLocal()
@@ -402,6 +522,7 @@ def delete_profile(data: DeleteAccountRequest, current_user: UserDB = Depends(ge
         return {"message": "Account deleted successfully"}
     finally:
         db.close()
+
 
 # --- SUPPORT TICKETS ROUTES ---
 @app.post("/api/tickets")
@@ -423,6 +544,7 @@ def create_ticket(ticket: TicketCreate, bg: BackgroundTasks, current_user: UserD
     finally:
         db.close()
 
+
 @app.get("/api/tickets")
 def get_tickets(current_user: UserDB = Depends(get_current_user)):
     db = SessionLocal()
@@ -430,6 +552,7 @@ def get_tickets(current_user: UserDB = Depends(get_current_user)):
         return db.query(TicketDB).filter(TicketDB.user_id == current_user.id).order_by(TicketDB.id.desc()).all()
     finally:
         db.close()
+
 
 # --- BILLING INVOICES ROUTES ---
 @app.get("/api/invoices")
@@ -441,6 +564,7 @@ def get_invoices(current_user: UserDB = Depends(get_current_user)):
     finally:
         db.close()
 
+
 # --- ADMIN ROUTES ---
 @app.get("/api/messages")
 def get_all_messages(current_user: UserDB = Depends(get_current_user)):
@@ -451,6 +575,7 @@ def get_all_messages(current_user: UserDB = Depends(get_current_user)):
         return db.query(MessageDB).order_by(MessageDB.id.desc()).all()
     finally:
         db.close()
+
 
 @app.get("/api/setup-admin")
 def setup_admin():
@@ -475,6 +600,7 @@ def setup_admin():
     finally:
         db.close()
 
+
 @app.get("/api/stats")
 def get_stats():
     db = SessionLocal()
@@ -497,15 +623,18 @@ def get_db():
     finally:
         db.close()
 
+
 def require_admin(current_user: UserDB = Depends(get_current_user)):
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
     return current_user
 
+
 def audit(db, actor: str, action: str, detail: str = ""):
     db.add(AuditDB(actor=actor, action=action, detail=detail,
                    created_at=datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")))
     db.commit()
+
 
 async def send_email(to: str, subject: str, html: str) -> bool:
     async with httpx.AsyncClient() as client:
@@ -516,12 +645,15 @@ async def send_email(to: str, subject: str, html: str) -> bool:
         )
         return r.status_code == 200
 
+
 class UserAdminUpdate(BaseModel):
     role: Optional[str] = None
     is_verified: Optional[bool] = None
 
+
 class TicketStatusUpdate(BaseModel):
     status: str
+
 
 class InvoiceCreate(BaseModel):
     user_id: int
@@ -529,10 +661,12 @@ class InvoiceCreate(BaseModel):
     amount: str
     date: str
 
+
 class BroadcastForm(BaseModel):
     subject: str
     body: str
     audience: str = "all"  # all | clients
+
 
 @app.get("/api/admin/stats")
 def admin_stats(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -544,10 +678,12 @@ def admin_stats(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
         "invoices": db.query(InvoiceDB).count(),
     }
 
+
 @app.get("/api/admin/users")
 def admin_users(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     keys = ("id", "username", "first_name", "last_name", "email", "phone", "company_name", "job_title", "role", "is_verified")
     return [{k: getattr(u, k) for k in keys} for u in db.query(UserDB).order_by(UserDB.id.desc()).all()]
+
 
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(user_id: int, data: UserAdminUpdate, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -566,6 +702,7 @@ def admin_update_user(user_id: int, data: UserAdminUpdate, admin: UserDB = Depen
     audit(db, admin.username, "USER_UPDATE", f"{u.email}: {data.dict(exclude_none=True)}")
     return {"message": "User updated"}
 
+
 @app.delete("/api/admin/users/{user_id}")
 def admin_delete_user(user_id: int, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     u = db.get(UserDB, user_id)
@@ -579,12 +716,14 @@ def admin_delete_user(user_id: int, admin: UserDB = Depends(require_admin), db=D
     audit(db, admin.username, "USER_DELETE", email)
     return {"message": "User deleted"}
 
+
 @app.get("/api/admin/tickets")
 def admin_tickets(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     emails = {u.id: u.email for u in db.query(UserDB).all()}
     return [{"id": t.id, "user_email": emails.get(t.user_id, "deleted user"), "subject": t.subject,
              "category": t.category, "description": t.description, "status": t.status, "created_at": t.created_at}
             for t in db.query(TicketDB).order_by(TicketDB.id.desc()).all()]
+
 
 @app.patch("/api/admin/tickets/{ticket_id}")
 def admin_update_ticket(ticket_id: int, data: TicketStatusUpdate, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -598,6 +737,7 @@ def admin_update_ticket(ticket_id: int, data: TicketStatusUpdate, admin: UserDB 
     audit(db, admin.username, "TICKET_STATUS", f"#{t.id} -> {data.status}")
     return {"message": "Ticket updated"}
 
+
 @app.delete("/api/messages/{message_id}")
 def admin_delete_message(message_id: int, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     m = db.get(MessageDB, message_id)
@@ -608,11 +748,13 @@ def admin_delete_message(message_id: int, admin: UserDB = Depends(require_admin)
     audit(db, admin.username, "MESSAGE_DELETE", f"#{message_id}")
     return {"message": "Message deleted"}
 
+
 @app.get("/api/admin/invoices")
 def admin_invoices(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     emails = {u.id: u.email for u in db.query(UserDB).all()}
     return [{"id": i.id, "user_email": emails.get(i.user_id, "deleted user"), "invoice_number": i.invoice_number,
              "amount": i.amount, "date": i.date} for i in db.query(InvoiceDB).order_by(InvoiceDB.id.desc()).all()]
+
 
 @app.post("/api/admin/invoices")
 def admin_create_invoice(data: InvoiceCreate, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -623,6 +765,7 @@ def admin_create_invoice(data: InvoiceCreate, admin: UserDB = Depends(require_ad
     audit(db, admin.username, "INVOICE_CREATE", f"{data.invoice_number} ({data.amount})")
     return {"message": "Invoice created"}
 
+
 @app.delete("/api/admin/invoices/{invoice_id}")
 def admin_delete_invoice(invoice_id: int, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     inv = db.get(InvoiceDB, invoice_id)
@@ -632,6 +775,7 @@ def admin_delete_invoice(invoice_id: int, admin: UserDB = Depends(require_admin)
     db.commit()
     audit(db, admin.username, "INVOICE_DELETE", inv.invoice_number)
     return {"message": "Invoice deleted"}
+
 
 @app.post("/api/admin/broadcast")
 async def admin_broadcast(f: BroadcastForm, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -646,19 +790,14 @@ async def admin_broadcast(f: BroadcastForm, admin: UserDB = Depends(require_admi
     audit(db, admin.username, "BROADCAST", f"'{f.subject}' -> {sent} recipients")
     return {"message": f"Broadcast delivered to {sent} recipient(s)", "sent": sent}
 
+
 @app.get("/api/admin/audit")
 def admin_audit(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     return [{"id": a.id, "actor": a.actor, "action": a.action, "detail": a.detail, "created_at": a.created_at}
             for a in db.query(AuditDB).order_by(AuditDB.id.desc()).limit(500).all()]
 
 
-
 # ======================= PLATFORM / OPS API =======================
-import json, secrets, hashlib
-from collections import deque, Counter
-from fastapi.responses import JSONResponse
-from sqlalchemy import Text, select
-
 class RecordDB(Base):
     """Generic admin-managed records: engines, protocols, nodes, updates, rollbacks, subscriptions,
     transactions, payouts, announcements, firewall rules, webhooks, webhook logs, API keys, revocations."""
@@ -667,6 +806,7 @@ class RecordDB(Base):
     kind = Column(String, index=True)
     data = Column(Text)
     created_at = Column(String)
+
 
 Base.metadata.create_all(bind=engine)
 
@@ -678,18 +818,22 @@ REQ_LOG = deque(maxlen=1000)
 BLOCKED_IPS: set = set()
 REVOKED: dict = {}
 
+
 def now_str():
     return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
 
 def client_ip(request: Request) -> str:
     fwd = request.headers.get("x-forwarded-for")
     return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
+
 
 def rec_out(r):
     d = json.loads(r.data or "{}")
     d.pop("hash", None)
     d.update(id=r.id, kind=r.kind, created_at=r.created_at)
     return d
+
 
 def refresh_security(db):
     BLOCKED_IPS.clear()
@@ -701,7 +845,11 @@ def refresh_security(db):
         if r.kind == "revocation":
             REVOKED[d["username"]] = max(REVOKED.get(d["username"], 0), d["at"])
 
-_boot = SessionLocal(); refresh_security(_boot); _boot.close()
+
+_boot = SessionLocal()
+refresh_security(_boot)
+_boot.close()
+
 
 @app.middleware("http")
 async def monitor(request: Request, call_next):
@@ -721,22 +869,27 @@ async def monitor(request: Request, call_next):
                         "status": resp.status_code, "ms": round((time.time() - t0) * 1000), "ip": ip, "error": err})
     return resp
 
+
 class RecordIn(BaseModel):
     data: dict
+
 
 def _check_kind(kind):
     if kind not in KINDS:
         raise HTTPException(status_code=404, detail="Unknown record type")
+
 
 def _guard_self_block(kind, data, request):
     if kind == "firewall" and data.get("action") == "Block" and data.get("status", "Active") == "Active" \
             and str(data.get("ip", "")).strip() == client_ip(request):
         raise HTTPException(status_code=400, detail="Refusing to block your own IP address")
 
+
 @app.get("/api/admin/records/{kind}")
 def list_records(kind: str, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     _check_kind(kind)
     return [rec_out(r) for r in db.query(RecordDB).filter(RecordDB.kind == kind).order_by(RecordDB.id.desc()).limit(500).all()]
+
 
 @app.post("/api/admin/records/{kind}")
 def create_record(kind: str, body: RecordIn, request: Request, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -745,11 +898,13 @@ def create_record(kind: str, body: RecordIn, request: Request, admin: UserDB = D
         raise HTTPException(status_code=400, detail="Not allowed for this type")
     _guard_self_block(kind, body.data, request)
     r = RecordDB(kind=kind, data=json.dumps(body.data), created_at=now_str())
-    db.add(r); db.commit()
+    db.add(r)
+    db.commit()
     if kind == "firewall":
         refresh_security(db)
     audit(db, admin.username, f"{kind.upper()}_CREATE", str(body.data)[:200])
     return rec_out(r)
+
 
 @app.patch("/api/admin/records/{kind}/{rid}")
 def update_record(kind: str, rid: int, body: RecordIn, request: Request, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -757,13 +912,16 @@ def update_record(kind: str, rid: int, body: RecordIn, request: Request, admin: 
     r = db.get(RecordDB, rid)
     if not r or r.kind != kind:
         raise HTTPException(status_code=404, detail="Record not found")
-    d = json.loads(r.data or "{}"); d.update(body.data)
+    d = json.loads(r.data or "{}")
+    d.update(body.data)
     _guard_self_block(kind, d, request)
-    r.data = json.dumps(d); db.commit()
+    r.data = json.dumps(d)
+    db.commit()
     if kind == "firewall":
         refresh_security(db)
     audit(db, admin.username, f"{kind.upper()}_UPDATE", f"#{rid} {str(body.data)[:150]}")
     return rec_out(r)
+
 
 @app.delete("/api/admin/records/{kind}/{rid}")
 def delete_record(kind: str, rid: int, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -771,24 +929,29 @@ def delete_record(kind: str, rid: int, admin: UserDB = Depends(require_admin), d
     r = db.get(RecordDB, rid)
     if not r or r.kind != kind or kind == "revocation":
         raise HTTPException(status_code=404, detail="Record not found")
-    db.delete(r); db.commit()
+    db.delete(r)
+    db.commit()
     if kind == "firewall":
         refresh_security(db)
     audit(db, admin.username, f"{kind.upper()}_DELETE", f"#{rid}")
     return {"message": "Deleted"}
 
+
 class KeyIn(BaseModel):
     name: str
     scope: str = "read"
+
 
 @app.post("/api/admin/keys")
 def create_key(data: KeyIn, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     raw = "rmg_" + secrets.token_urlsafe(32)
     meta = {"name": data.name, "scope": data.scope, "prefix": raw[:12] + "…", "hash": hashlib.sha256(raw.encode()).hexdigest(), "status": "Active"}
     r = RecordDB(kind="key", data=json.dumps(meta), created_at=now_str())
-    db.add(r); db.commit()
+    db.add(r)
+    db.commit()
     audit(db, admin.username, "KEY_CREATE", f"{data.name} ({data.scope})")
     return {"key": raw, **rec_out(r)}  # raw key is shown ONCE; only its SHA-256 is stored
+
 
 @app.post("/api/admin/webhooks/{rid}/test")
 async def test_webhook(rid: int, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -804,12 +967,15 @@ async def test_webhook(rid: int, admin: UserDB = Depends(require_admin), db=Depe
         err = str(e)[:200]
     log = {"webhook": d.get("name"), "url": d.get("url"), "event": "test", "status": code or "ERR",
            "ok": 200 <= code < 300, "ms": round((time.time() - t0) * 1000), "error": err}
-    db.add(RecordDB(kind="webhook_log", data=json.dumps(log), created_at=now_str())); db.commit()
+    db.add(RecordDB(kind="webhook_log", data=json.dumps(log), created_at=now_str()))
+    db.commit()
     audit(db, admin.username, "WEBHOOK_TEST", f"{d.get('name')} -> {code or 'ERR'}")
     return log
 
+
 class RevokeIn(BaseModel):
     username: str
+
 
 @app.get("/api/admin/sessions")
 def admin_sessions(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -824,18 +990,22 @@ def admin_sessions(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
             u["failed"] += 1
     return list(out.values())
 
+
 @app.post("/api/admin/sessions/revoke")
 def revoke_sessions(data: RevokeIn, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     at = int(time.time())
-    db.add(RecordDB(kind="revocation", data=json.dumps({"username": data.username, "at": at}), created_at=now_str())); db.commit()
+    db.add(RecordDB(kind="revocation", data=json.dumps({"username": data.username, "at": at}), created_at=now_str()))
+    db.commit()
     REVOKED[data.username] = at
     audit(db, admin.username, "SESSIONS_REVOKED", data.username)
     return {"message": f"All sessions for {data.username} revoked"}
+
 
 @app.get("/api/admin/requests")
 def admin_requests(errors: bool = False, limit: int = 500, admin: UserDB = Depends(require_admin)):
     rows = [r for r in REQ_LOG if (not errors or r["status"] >= 500 or r["error"])]
     return [{k: v for k, v in r.items() if k != "ts"} for r in rows[:min(limit, 1000)]]
+
 
 @app.get("/api/admin/routes")
 def admin_routes(admin: UserDB = Depends(require_admin)):
@@ -852,6 +1022,7 @@ def admin_routes(admin: UserDB = Depends(require_admin)):
                         "avg_ms": round(sum(r["ms"] for r in hits) / len(hits)) if hits else 0})
     return out
 
+
 @app.get("/api/admin/health")
 def admin_health(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     recent = [r for r in REQ_LOG if time.time() - r["ts"] < 300]
@@ -864,11 +1035,14 @@ def admin_health(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
             "avg_ms": round(sum(r["ms"] for r in recent) / len(recent)) if recent else 0,
             "blocked_ips": len(BLOCKED_IPS), "tables": {n: db.query(t).count() for n, t in Base.metadata.tables.items()}}
 
+
 HIDDEN_COLS = {"hashed_password", "verification_code"}
+
 
 @app.get("/api/admin/db")
 def admin_db_tables(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     return [{"name": n, "rows": db.query(t).count(), "columns": [c.name for c in t.columns if c.name not in HIDDEN_COLS]} for n, t in Base.metadata.tables.items()]
+
 
 @app.get("/api/admin/db/{table}")
 def admin_db_rows(table: str, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
@@ -880,17 +1054,24 @@ def admin_db_rows(table: str, admin: UserDB = Depends(require_admin), db=Depends
         q = q.where(t.c.kind != "key")
     return [dict(r) for r in db.execute(q).mappings().all()]
 
+
 @app.get("/api/admin/analytics")
 def admin_analytics(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     users, tickets, invs = db.query(UserDB).all(), db.query(TicketDB).all(), db.query(InvoiceDB).all()
     emails = {u.id: u.email for u in users}
     rev, per_client, total = {}, Counter(), 0.0
     for i in invs:
-        try: amt = float(str(i.amount).replace("$", "").replace(",", ""))
-        except ValueError: amt = 0.0
-        try: key = datetime.strptime(i.date, "%b %d, %Y").strftime("%Y-%m")
-        except ValueError: key = "unknown"
-        rev[key] = rev.get(key, 0) + amt; total += amt; per_client[emails.get(i.user_id, "deleted")] += amt
+        try:
+            amt = float(str(i.amount).replace("$", "").replace(",", ""))
+        except ValueError:
+            amt = 0.0
+        try:
+            key = datetime.strptime(i.date, "%b %d, %Y").strftime("%Y-%m")
+        except ValueError:
+            key = "unknown"
+        rev[key] = rev.get(key, 0) + amt
+        total += amt
+        per_client[emails.get(i.user_id, "deleted")] += amt
     hours = Counter(r["time"][11:13] + ":00" for r in REQ_LOG if time.time() - r["ts"] < 43200)
     return {"users_total": len(users), "users_verified": sum(1 for u in users if u.is_verified), "tickets_total": len(tickets),
             "revenue_total": total, "invoice_count": len(invs),
@@ -901,6 +1082,7 @@ def admin_analytics(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
             "revenue_by_month": sorted([list(x) for x in rev.items()]), "top_clients": [list(x) for x in per_client.most_common(10)],
             "requests_by_hour": sorted([list(x) for x in hours.items()])}
 
+
 @app.get("/api/admin/feed")
 def admin_feed(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     ev = [{"t": a.created_at, "kind": "audit", "msg": f"{a.actor} · {a.action} · {a.detail}"}
@@ -908,6 +1090,7 @@ def admin_feed(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     ev += [{"t": r["time"], "kind": "error" if r["status"] >= 500 else "req", "msg": f'{r["method"]} {r["path"]} → {r["status"]} ({r["ms"]}ms) {r["ip"]}'}
            for r in list(REQ_LOG) if not r["path"].startswith("/api/admin")][:30]
     return sorted(ev, key=lambda e: e["t"], reverse=True)[:50]
+
 
 @app.get("/api/announcements")
 def public_announcements(db=Depends(get_db)):
@@ -919,13 +1102,7 @@ def public_announcements(db=Depends(get_db)):
     return out
 
 
-
 # ======================= CLIENT PORTAL API =======================
-import asyncio, hmac, ipaddress, socket
-from typing import List
-from urllib.parse import urlparse
-from sqlalchemy import text as sql_text
-
 class UserRecordDB(Base):
     """Per-client data: bots, API keys, webhooks, team, integrations, CRM, workflows, vault files, security policy."""
     __tablename__ = "user_records"
@@ -935,28 +1112,34 @@ class UserRecordDB(Base):
     data = Column(Text)
     created_at = Column(String)
 
+
 Base.metadata.create_all(bind=engine)
 
 UKINDS = {"bot", "key", "webhook", "webhook_log", "team", "integration", "crm", "workflow", "vault"}
 LIMITS = {"bot": 20, "key": 10, "webhook": 10, "team": 25, "integration": 8, "crm": 500, "workflow": 20, "vault": 15}
-PROTECTED = {"hash", "blob", "secret", "prefix"}
+PROTECTED = {"hash", "blob", "secret", "prefix", "storage_path"}
 SEC: dict = {}
 _b = SessionLocal()
 for _r in _b.query(UserRecordDB).filter(UserRecordDB.kind == "security").all():
     SEC[_r.user_id] = json.loads(_r.data or "{}")
 _b.close()
 
+
 def urec_out(r):
     d = json.loads(r.data or "{}")
-    d.pop("hash", None); d.pop("blob", None)
+    d.pop("hash", None)
+    d.pop("blob", None)
+    d.pop("storage_path", None)
     d.update(id=r.id, kind=r.kind, created_at=r.created_at)
     return d
+
 
 def own_rec(db, rid, user, kind=None):
     r = db.get(UserRecordDB, rid)
     if not r or r.user_id != user.id or (kind and r.kind != kind):
         raise HTTPException(status_code=404, detail="Record not found")
     return r
+
 
 def safe_url(url):
     """Reject non-http(s) and private/internal targets (SSRF protection)."""
@@ -972,11 +1155,16 @@ def safe_url(url):
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
             raise HTTPException(status_code=400, detail="URL must point to a public host")
 
+
 def provider_payload(provider, text, body):
-    if provider == "Slack": return {"text": f"*RMG* · {text}"}
-    if provider == "Discord": return {"content": f"**RMG** · {text}"}
-    if provider == "Microsoft Teams": return {"text": f"RMG · {text}"}
+    if provider == "Slack":
+        return {"text": f"*RMG* · {text}"}
+    if provider == "Discord":
+        return {"content": f"**RMG** · {text}"}
+    if provider == "Microsoft Teams":
+        return {"text": f"RMG · {text}"}
     return body  # Zapier / generic JSON
+
 
 async def deliver(kind, d, event, text):
     body = {"event": event, "text": text, "timestamp": now_str()}
@@ -997,9 +1185,11 @@ async def deliver(kind, d, event, text):
         err = str(e)[:150]
     return code, round((time.time() - t0) * 1000), err
 
+
 def add_log(db, uid, name, url, event, code, ms, err):
     d = {"target": name, "url": url, "event": event, "status": code or "ERR", "ok": 200 <= code < 300, "ms": ms, "error": err}
     db.add(UserRecordDB(user_id=uid, kind="webhook_log", data=json.dumps(d), created_at=now_str()))
+
 
 async def fire(user_id: int, event: str, text: str):
     """Deliver an event to the client's webhooks, integrations and workflow rules (runs in the background)."""
@@ -1011,7 +1201,8 @@ async def fire(user_id: int, event: str, text: str):
             if r.kind == "workflow":
                 if user and d.get("trigger") == event and d.get("status", "Active") == "Active":
                     await send_email(user.email, f"[RMG] {d.get('name', 'Workflow')}", f"<p>{escape(text)}</p>")
-                    d["runs"] = d.get("runs", 0) + 1; r.data = json.dumps(d)
+                    d["runs"] = d.get("runs", 0) + 1
+                    r.data = json.dumps(d)
                 continue
             if d.get("status", "Active") not in ("Active", "Connected"):
                 continue
@@ -1023,12 +1214,18 @@ async def fire(user_id: int, event: str, text: str):
     finally:
         db.close()
 
+
 async def send_invite(email: str, inviter: UserDB, role: str):
-    await send_email(email, "You've been invited to an RMG workspace",
-        f"<div style='font-family:sans-serif'><h2>You're invited</h2><p>{escape(inviter.first_name)} {escape(inviter.last_name)} ({escape(inviter.company_name or '')}) invited you as <b>{escape(role)}</b> on RMG Technologies. Create your account with this email address to get started.</p></div>")
+    await send_email(
+        email,
+        "You've been invited to an RMG workspace",
+        f"<div style='font-family:sans-serif'><h2>You're invited</h2><p>{escape(inviter.first_name)} {escape(inviter.last_name)} ({escape(inviter.company_name or '')}) invited you as <b>{escape(role)}</b> on RMG Technologies. Create your account with this email address to get started.</p></div>",
+    )
+
 
 class RecordInU(BaseModel):
     data: dict
+
 
 @app.get("/api/me/records/{kind}")
 def me_list(kind: str, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
@@ -1036,6 +1233,7 @@ def me_list(kind: str, user: UserDB = Depends(get_current_user), db=Depends(get_
         raise HTTPException(status_code=404, detail="Unknown type")
     rows = db.query(UserRecordDB).filter(UserRecordDB.user_id == user.id, UserRecordDB.kind == kind).order_by(UserRecordDB.id.desc()).limit(300).all()
     return [urec_out(r) for r in rows]
+
 
 @app.post("/api/me/records/{kind}")
 def me_create(kind: str, body: RecordInU, bg: BackgroundTasks, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
@@ -1049,7 +1247,8 @@ def me_create(kind: str, body: RecordInU, bg: BackgroundTasks, user: UserDB = De
     if kind in ("webhook", "integration"):
         safe_url(d.get("url"))
     if kind == "webhook":
-        d["secret"] = "whsec_" + secrets.token_hex(16); d.setdefault("status", "Active")
+        d["secret"] = "whsec_" + secrets.token_hex(16)
+        d.setdefault("status", "Active")
     if kind == "integration":
         d["status"] = "Connected"
     if kind == "team":
@@ -1061,23 +1260,27 @@ def me_create(kind: str, body: RecordInU, bg: BackgroundTasks, user: UserDB = De
         d.update(email=em, status="Invited")
         bg.add_task(send_invite, em, user, d.get("role", "Developer"))
     r = UserRecordDB(user_id=user.id, kind=kind, data=json.dumps(d), created_at=now_str())
-    db.add(r); db.commit()
+    db.add(r)
+    db.commit()
     audit(db, user.username, f"{kind.upper()}_CREATE", str(d.get("name") or d.get("email") or d.get("provider") or "")[:120])
     ev = {"bot": "bot.created", "team": "member.invited"}.get(kind)
     if ev:
         bg.add_task(fire, user.id, ev, f"{kind.title()} '{d.get('name') or d.get('email')}' created")
     return urec_out(r)
 
+
 @app.patch("/api/me/records/{kind}/{rid}")
 def me_update(kind: str, rid: int, body: RecordInU, bg: BackgroundTasks, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     if kind not in UKINDS:
         raise HTTPException(status_code=404, detail="Unknown type")
     r = own_rec(db, rid, user, kind)
-    prev = json.loads(r.data or "{}"); d = dict(prev)
+    prev = json.loads(r.data or "{}")
+    d = dict(prev)
     d.update({k: v for k, v in body.data.items() if k not in PROTECTED})
     if kind in ("webhook", "integration") and d.get("url") != prev.get("url"):
         safe_url(d.get("url"))
-    r.data = json.dumps(d); db.commit()
+    r.data = json.dumps(d)
+    db.commit()
     audit(db, user.username, f"{kind.upper()}_UPDATE", f"{d.get('name') or d.get('provider') or rid}: {str(body.data)[:100]}")
     st = d.get("status")
     if st != prev.get("status"):
@@ -1086,14 +1289,20 @@ def me_update(kind: str, rid: int, body: RecordInU, bg: BackgroundTasks, user: U
             bg.add_task(fire, user.id, ev, f"{kind.title()} '{d.get('name')}' is now {st}")
     return urec_out(r)
 
+
 @app.delete("/api/me/records/{kind}/{rid}")
-def me_delete(kind: str, rid: int, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
+async def me_delete(kind: str, rid: int, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     if kind not in UKINDS:
         raise HTTPException(status_code=404, detail="Unknown type")
     r = own_rec(db, rid, user, kind)
-    db.delete(r); db.commit()
+    d = json.loads(r.data or "{}")
+    if kind == "vault" and d.get("storage_path"):
+        await delete_from_vault_bucket(d["storage_path"])
+    db.delete(r)
+    db.commit()
     audit(db, user.username, f"{kind.upper()}_DELETE", f"#{rid}")
     return {"message": "Deleted"}
+
 
 @app.post("/api/me/keys")
 def me_create_key(data: KeyIn, bg: BackgroundTasks, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
@@ -1103,10 +1312,76 @@ def me_create_key(data: KeyIn, bg: BackgroundTasks, user: UserDB = Depends(get_c
     d = {"name": data.name.strip()[:60] or "Untitled key", "scope": data.scope if data.scope in ("read", "write") else "read",
          "prefix": raw[:16] + "…", "hash": hashlib.sha256(raw.encode()).hexdigest(), "status": "Active", "calls": 0, "last_used": "never"}
     r = UserRecordDB(user_id=user.id, kind="key", data=json.dumps(d), created_at=now_str())
-    db.add(r); db.commit()
+    db.add(r)
+    db.commit()
     audit(db, user.username, "KEY_CREATE", d["name"])
     bg.add_task(fire, user.id, "key.created", f"API key '{d['name']}' created")
     return {"key": raw, **urec_out(r)}  # shown once; only the SHA-256 is stored
+
+
+@app.post("/api/me/vault/upload")
+async def vault_upload_file(
+    bg: BackgroundTasks,
+    file: UploadFile = File(...),
+    iv: Optional[str] = Form(default=None),
+    salt: Optional[str] = Form(default=None),
+    user: UserDB = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    if db.query(UserRecordDB).filter(UserRecordDB.user_id == user.id, UserRecordDB.kind == "vault").count() >= LIMITS["vault"]:
+        raise HTTPException(status_code=400, detail="Vault is full (15 files)")
+    content = await file.read()
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(content) > MAX_VAULT_BYTES:
+        raise HTTPException(status_code=413, detail="Maximum file size is 2.5 MB")
+
+    content_type = file.content_type or mimetypes.guess_type(file.filename or "")[0] or "application/octet-stream"
+    object_path = _vault_object_path(user.id, file.filename or "vault_item")
+    await upload_to_vault_bucket(object_path, content, content_type)
+
+    meta = {
+        "name": file.filename or "vault_item",
+        "size": len(content),
+        "content_type": content_type,
+        "storage_path": object_path,
+        "iv": iv,
+        "salt": salt,
+    }
+    rec = UserRecordDB(user_id=user.id, kind="vault", data=json.dumps(meta), created_at=now_str())
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    audit(db, user.username, "VAULT_UPLOAD", meta["name"][:80])
+    bg.add_task(fire, user.id, "vault.uploaded", f"File '{meta['name']}' stored in vault")
+    return {
+        "id": rec.id,
+        "kind": "vault",
+        "name": meta["name"],
+        "size": meta["size"],
+        "content_type": meta["content_type"],
+        "iv": meta["iv"],
+        "salt": meta["salt"],
+        "created_at": rec.created_at,
+    }
+
+
+@app.get("/api/me/vault/{rid}/download")
+async def vault_download_file(rid: int, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
+    rec = own_rec(db, rid, user, "vault")
+    meta = json.loads(rec.data or "{}")
+    object_path = meta.get("storage_path")
+    if not object_path:
+        raise HTTPException(status_code=404, detail="Stored file path not found")
+
+    raw_bytes = await download_from_vault_bucket(object_path)
+    audit(db, user.username, "VAULT_DOWNLOAD", str(rid))
+    return Response(
+        content=raw_bytes,
+        media_type=meta.get("content_type") or "application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{os.path.basename(meta.get("name", "file"))}"'},
+    )
+
 
 class VaultIn(BaseModel):
     name: str
@@ -1115,6 +1390,7 @@ class VaultIn(BaseModel):
     salt: str
     blob: str
 
+
 @app.post("/api/me/vault")
 def vault_upload(data: VaultIn, bg: BackgroundTasks, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     if len(data.blob) > 3_600_000:
@@ -1122,10 +1398,12 @@ def vault_upload(data: VaultIn, bg: BackgroundTasks, user: UserDB = Depends(get_
     if db.query(UserRecordDB).filter(UserRecordDB.user_id == user.id, UserRecordDB.kind == "vault").count() >= LIMITS["vault"]:
         raise HTTPException(status_code=400, detail="Vault is full (15 files)")
     r = UserRecordDB(user_id=user.id, kind="vault", data=json.dumps(data.dict()), created_at=now_str())
-    db.add(r); db.commit()
+    db.add(r)
+    db.commit()
     audit(db, user.username, "VAULT_UPLOAD", data.name[:80])
     bg.add_task(fire, user.id, "vault.uploaded", "An encrypted file was added to your vault")
     return urec_out(r)
+
 
 @app.get("/api/me/vault/{rid}")
 def vault_get(rid: int, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
@@ -1133,14 +1411,17 @@ def vault_get(rid: int, user: UserDB = Depends(get_current_user), db=Depends(get
     audit(db, user.username, "VAULT_DOWNLOAD", str(rid))
     return json.loads(r.data)
 
+
 class SecurityIn(BaseModel):
     session_hours: int = 24
     ip_enforce: bool = False
     ips: List[str] = []
 
+
 @app.get("/api/me/security")
 def me_security(request: Request, user: UserDB = Depends(get_current_user)):
     return {"session_hours": 24, "ip_enforce": False, "ips": [], **SEC.get(user.id, {}), "current_ip": client_ip(request)}
+
 
 @app.put("/api/me/security")
 def me_security_set(data: SecurityIn, request: Request, bg: BackgroundTasks, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
@@ -1150,38 +1431,48 @@ def me_security_set(data: SecurityIn, request: Request, bg: BackgroundTasks, use
     for x in data.ips:
         x = x.strip()
         if x:
-            try: ips.append(str(ipaddress.ip_address(x)))
-            except ValueError: raise HTTPException(status_code=400, detail=f"Invalid IP address: {x}")
+            try:
+                ips.append(str(ipaddress.ip_address(x)))
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Invalid IP address: {x}")
     me = client_ip(request)
     if data.ip_enforce and (not ips or me not in ips):
         raise HTTPException(status_code=400, detail=f"Add your current IP ({me}) to the allowlist before enforcing it, or you would lock yourself out.")
     d = {"session_hours": data.session_hours, "ip_enforce": data.ip_enforce, "ips": ips}
     r = db.query(UserRecordDB).filter(UserRecordDB.user_id == user.id, UserRecordDB.kind == "security").first()
-    if r: r.data = json.dumps(d)
-    else: db.add(UserRecordDB(user_id=user.id, kind="security", data=json.dumps(d), created_at=now_str()))
-    db.commit(); SEC[user.id] = d
+    if r:
+        r.data = json.dumps(d)
+    else:
+        db.add(UserRecordDB(user_id=user.id, kind="security", data=json.dumps(d), created_at=now_str()))
+    db.commit()
+    SEC[user.id] = d
     audit(db, user.username, "SECURITY_UPDATE", f"session={data.session_hours}h ip_enforce={data.ip_enforce} ips={len(ips)}")
     bg.add_task(fire, user.id, "security.updated", "Your security policy was changed")
     return {"message": "Security settings saved"}
+
 
 @app.get("/api/me/sessions")
 def me_sessions(user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     rows = db.query(AuditDB).filter(AuditDB.actor == user.username, AuditDB.action.in_(["LOGIN", "LOGIN_FAILED"])).order_by(AuditDB.id.desc()).limit(40).all()
     return [{"time": a.created_at, "ip": a.detail, "ok": a.action == "LOGIN"} for a in rows]
 
+
 @app.post("/api/me/sessions/revoke")
 def me_revoke(bg: BackgroundTasks, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     at = int(time.time())
-    db.add(RecordDB(kind="revocation", data=json.dumps({"username": user.username, "at": at}), created_at=now_str())); db.commit()
+    db.add(RecordDB(kind="revocation", data=json.dumps({"username": user.username, "at": at}), created_at=now_str()))
+    db.commit()
     REVOKED[user.username] = at
     audit(db, user.username, "SESSIONS_REVOKED", "all devices")
     bg.add_task(fire, user.id, "sessions.revoked", "All sessions were signed out")
     return {"message": "Signed out on all devices"}
 
+
 @app.get("/api/me/activity")
 def me_activity(limit: int = 300, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     rows = db.query(AuditDB).filter(AuditDB.actor == user.username).order_by(AuditDB.id.desc()).limit(min(limit, 1000)).all()
     return [{"id": a.id, "time": a.created_at, "action": a.action, "detail": a.detail} for a in rows]
+
 
 @app.get("/api/me/overview")
 def me_overview(user: UserDB = Depends(get_current_user), db=Depends(get_db)):
@@ -1192,8 +1483,10 @@ def me_overview(user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     total = 0.0
     invs = db.query(InvoiceDB).filter(InvoiceDB.user_id == user.id).all()
     for i in invs:
-        try: total += float(str(i.amount).replace("$", "").replace(",", ""))
-        except ValueError: pass
+        try:
+            total += float(str(i.amount).replace("$", "").replace(",", ""))
+        except ValueError:
+            pass
     acts = db.query(AuditDB).filter(AuditDB.actor == user.username).order_by(AuditDB.id.desc()).limit(1000).all()
     per_day = Counter(a.created_at[:10] for a in acts)
     days = [(datetime.utcnow() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(13, -1, -1)]
@@ -1212,6 +1505,7 @@ def me_overview(user: UserDB = Depends(get_current_user), db=Depends(get_db)):
         "last_login": next((a.created_at for a in acts if a.action == "LOGIN"), None),
     }
 
+
 @app.get("/api/me/subscription")
 def me_subscription(user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     for r in db.query(RecordDB).filter(RecordDB.kind == "subscription").order_by(RecordDB.id.desc()).all():
@@ -1220,8 +1514,10 @@ def me_subscription(user: UserDB = Depends(get_current_user), db=Depends(get_db)
             return d
     return None
 
+
 class TicketStatus(BaseModel):
     status: str
+
 
 @app.patch("/api/tickets/{tid}/status")
 def me_ticket_status(tid: int, data: TicketStatus, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
@@ -1230,28 +1526,35 @@ def me_ticket_status(tid: int, data: TicketStatus, user: UserDB = Depends(get_cu
         raise HTTPException(status_code=404, detail="Ticket not found")
     if data.status not in ("Open", "Closed"):
         raise HTTPException(status_code=400, detail="Invalid status")
-    t.status = data.status; db.commit()
+    t.status = data.status
+    db.commit()
     audit(db, user.username, "TICKET_STATUS", f"#{tid} -> {data.status}")
     return {"message": "Ticket updated"}
+
 
 async def _test_target(kind: str, rid: int, user: UserDB, db):
     r = own_rec(db, rid, user, kind)
     d = json.loads(r.data or "{}")
     code, ms, err = await deliver(kind, d, "test", "Test event from RMG portal")
-    add_log(db, user.id, d.get("name") or d.get("provider"), d.get("url"), "test", code, ms, err); db.commit()
+    add_log(db, user.id, d.get("name") or d.get("provider"), d.get("url"), "test", code, ms, err)
+    db.commit()
     return {"status": code or "ERR", "ok": 200 <= code < 300, "ms": ms, "error": err}
+
 
 @app.post("/api/me/webhooks/{rid}/test")
 async def me_test_webhook(rid: int, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     return await _test_target("webhook", rid, user, db)
 
+
 @app.post("/api/me/integrations/{rid}/test")
 async def me_test_integration(rid: int, user: UserDB = Depends(get_current_user), db=Depends(get_db)):
     return await _test_target("integration", rid, user, db)
 
+
 # ---------- Market data (cached 30s, shared by all clients) ----------
 MARKET = {"ts": 0.0, "data": None}
 FX_LIST = ["EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "CNY", "INR", "ZAR", "AED", "KES", "NGN"]
+
 
 async def get_market():
     if MARKET["data"] and time.time() - MARKET["ts"] < 30:
@@ -1260,7 +1563,8 @@ async def get_market():
         async with httpx.AsyncClient(timeout=8) as c:
             cg = await c.get("https://api.coingecko.com/api/v3/coins/markets", params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": 12, "page": 1})
             fx = await c.get("https://open.er-api.com/v6/latest/USD")
-        cg.raise_for_status(); fx.raise_for_status()
+        cg.raise_for_status()
+        fx.raise_for_status()
         rates = fx.json().get("rates", {})
         MARKET["data"] = {"crypto": [{"id": x["id"], "symbol": x["symbol"].upper(), "name": x["name"], "price": x["current_price"],
                                       "change_24h": x.get("price_change_percentage_24h") or 0, "high": x.get("high_24h"), "low": x.get("low_24h"), "volume": x.get("total_volume")} for x in cg.json()],
@@ -1272,9 +1576,11 @@ async def get_market():
         MARKET["data"]["stale"] = True
     return MARKET["data"]
 
+
 @app.get("/api/market-data")
 async def market_data(user: UserDB = Depends(get_current_user)):
     return await get_market()
+
 
 # ---------- Public developer API (X-API-Key) ----------
 def api_key_user(x_api_key: str = Header(None), db=Depends(get_db)):
@@ -1285,23 +1591,28 @@ def api_key_user(x_api_key: str = Header(None), db=Depends(get_db)):
         d = json.loads(r.data or "{}")
         if d.get("hash") == h and d.get("status") == "Active":
             d["last_used"], d["calls"] = now_str(), d.get("calls", 0) + 1
-            r.data = json.dumps(d); db.commit()
+            r.data = json.dumps(d)
+            db.commit()
             return db.get(UserDB, r.user_id), d
     raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+
 
 @app.get("/api/v1/market-data")
 async def v1_market(auth=Depends(api_key_user)):
     return await get_market()
+
 
 @app.get("/api/v1/account")
 def v1_account(auth=Depends(api_key_user), db=Depends(get_db)):
     u, key = auth
     return {"name": f"{u.first_name} {u.last_name}", "email": u.email, "company": u.company_name, "key_scope": key["scope"], "key_calls": key["calls"]}
 
+
 @app.get("/api/v1/bots")
 def v1_bots(auth=Depends(api_key_user), db=Depends(get_db)):
     u, _ = auth
     return [urec_out(r) for r in db.query(UserRecordDB).filter(UserRecordDB.user_id == u.id, UserRecordDB.kind == "bot").all()]
+
 
 @app.post("/api/v1/bots/{rid}/status")
 def v1_bot_status(rid: int, data: TicketStatus, bg: BackgroundTasks, auth=Depends(api_key_user), db=Depends(get_db)):
@@ -1311,15 +1622,21 @@ def v1_bot_status(rid: int, data: TicketStatus, bg: BackgroundTasks, auth=Depend
     if data.status not in ("Running", "Paused", "Stopped"):
         raise HTTPException(status_code=400, detail="status must be Running, Paused or Stopped")
     r = own_rec(db, rid, u, "bot")
-    d = json.loads(r.data); d["status"] = data.status; r.data = json.dumps(d); db.commit()
+    d = json.loads(r.data)
+    d["status"] = data.status
+    r.data = json.dumps(d)
+    db.commit()
     audit(db, u.username, "BOT_STATUS_API", f"#{rid} -> {data.status}")
     bg.add_task(fire, u.id, {"Running": "bot.deployed", "Paused": "bot.paused", "Stopped": "bot.stopped"}[data.status], f"Bot '{d.get('name')}' is now {data.status} (via API)")
     return urec_out(r)
 
+
 # ---------- Public platform status ----------
 @app.get("/api/status")
 async def platform_status(db=Depends(get_db)):
-    t0 = time.time(); db.execute(sql_text("select 1")); db_ms = round((time.time() - t0) * 1000)
+    t0 = time.time()
+    db.execute(sql_text("select 1"))
+    db_ms = round((time.time() - t0) * 1000)
     age = time.time() - MARKET["ts"] if MARKET["data"] else None
     market = ("Operational", "live") if age is not None and age < 300 and not MARKET["data"].get("stale") else (("Degraded", "serving cached prices") if MARKET["data"] else ("Unknown", "no request served yet"))
     recent = [r for r in REQ_LOG if time.time() - r["ts"] < 300]
@@ -1332,7 +1649,6 @@ async def platform_status(db=Depends(get_db)):
                 {"name": "Authentication", "status": "Operational", "detail": "Token service active"},
                 {"name": "Market Data Feed", "status": market[0], "detail": market[1]},
                 {"name": "Email Delivery", "status": "Operational" if RESEND_API_KEY else "Not configured", "detail": "Resend API"}]}
-
 
 
 # ======================= AI CHAT ASSISTANT (Gemini proxy) =======================
@@ -1356,12 +1672,15 @@ CHAT_SYSTEM = (
 CHAT_HITS: dict = {}
 CHAT_DAY = {"day": "", "n": 0}
 
+
 class ChatMsg(BaseModel):
     role: str
     text: str
 
+
 class ChatIn(BaseModel):
     messages: List[ChatMsg]
+
 
 @app.post("/api/chat")
 async def chat(data: ChatIn, request: Request):
@@ -1383,7 +1702,8 @@ async def chat(data: ChatIn, request: Request):
         msgs.pop(0)
     if not msgs or msgs[-1].role != "user":
         raise HTTPException(status_code=400, detail="Send a message first.")
-    hits.append(t); CHAT_DAY["n"] += 1
+    hits.append(t)
+    CHAT_DAY["n"] += 1
     body = {"systemInstruction": {"parts": [{"text": CHAT_SYSTEM}]},
             "contents": [{"role": "user" if m.role == "user" else "model", "parts": [{"text": m.text[:1500]}]} for m in msgs],
             "generationConfig": {"maxOutputTokens": 700, "temperature": 0.6}}
@@ -1392,10 +1712,10 @@ async def chat(data: ChatIn, request: Request):
         for model in models:
             r = await c.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                              headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}, json=body)
-            if r.status_code == 404:      # model retired or renamed -> try the next one
+            if r.status_code == 404:  # model retired or renamed -> try the next one
                 continue
             if r.status_code != 200:
-                print(f"[chat] Gemini error {r.status_code} on {model}: {r.text[:400]}")   # visible in Render > Logs
+                print(f"[chat] Gemini error {r.status_code} on {model}: {r.text[:400]}")  # visible in Render > Logs
                 msg = {400: "The AI service rejected the request.", 401: "The AI key is invalid.", 403: "The AI key is not allowed to use this model (check key type/restrictions in Google AI Studio).", 429: "The AI service is busy. Try again shortly."}.get(r.status_code, "The AI service had a problem.")
                 raise HTTPException(status_code=502, detail=msg)
             cand = (r.json().get("candidates") or [{}])[0]
@@ -1405,9 +1725,9 @@ async def chat(data: ChatIn, request: Request):
     raise HTTPException(status_code=502, detail="No AI model is available right now.")
 
 
-
 # ======================= ACCOUNT RECOVERY & RATE LIMITS =======================
 ATTEMPTS: dict = {}
+
 
 def rate_ok(key: str, limit: int, window: int) -> bool:
     q, now = ATTEMPTS.setdefault(key, deque()), time.time()
@@ -1415,19 +1735,24 @@ def rate_ok(key: str, limit: int, window: int) -> bool:
         q.popleft()
     return len(q) < limit
 
+
 def rate_hit(key: str):
     ATTEMPTS.setdefault(key, deque()).append(time.time())
 
+
 class ForgotIn(BaseModel):
     email: EmailStr
+
 
 class ResetIn(BaseModel):
     email: EmailStr
     code: str
     new_password: str
 
+
 class ResendIn(BaseModel):
     email: EmailStr
+
 
 @app.post("/api/forgot-password")
 async def forgot_password(data: ForgotIn, request: Request, db=Depends(get_db)):
@@ -1438,11 +1763,16 @@ async def forgot_password(data: ForgotIn, request: Request, db=Depends(get_db)):
     u = db.query(UserDB).filter(UserDB.email == data.email).first()
     if u and u.is_verified:
         code = str(secrets.randbelow(900000) + 100000)
-        u.verification_code = f"reset:{code}:{int(time.time())}"; db.commit()
-        await send_email(u.email, "Reset your RMG password",
-            f"<div style='font-family:sans-serif;max-width:600px;margin:auto;padding:20px;border:1px solid #e2e8f0;border-radius:10px'><h2>Password reset</h2><p>Hello {escape(u.first_name or '')}, use this code to choose a new password. It expires in 15 minutes.</p><h1 style='background:#f1f5f9;padding:15px;border-radius:8px;text-align:center;letter-spacing:5px;color:#2563eb'>{code}</h1><p>If you didn't request this, you can ignore this email — your password has not changed.</p></div>")
+        u.verification_code = f"reset:{code}:{int(time.time())}"
+        db.commit()
+        await send_email(
+            u.email,
+            "Reset your RMG password",
+            f"<div style='font-family:sans-serif;max-width:600px;margin:auto;padding:20px;border:1px solid #e2e8f0;border-radius:10px'><h2>Password reset</h2><p>Hello {escape(u.first_name or '')}, use this code to choose a new password. It expires in 15 minutes.</p><h1 style='background:#f1f5f9;padding:15px;border-radius:8px;text-align:center;letter-spacing:5px;color:#2563eb'>{code}</h1><p>If you didn't request this, you can ignore this email — your password has not changed.</p></div>",
+        )
         audit(db, u.username, "PASSWORD_RESET_REQUESTED", ip)
     return {"message": "If an account exists for that email, a reset code has been sent."}  # same answer either way (no account enumeration)
+
 
 @app.post("/api/reset-password")
 def reset_password(data: ResetIn, request: Request, db=Depends(get_db)):
@@ -1454,16 +1784,21 @@ def reset_password(data: ResetIn, request: Request, db=Depends(get_db)):
     bad = HTTPException(status_code=400, detail="Invalid or expired code")
     u = db.query(UserDB).filter(UserDB.email == data.email).first()
     if not u or not (u.verification_code or "").startswith("reset:"):
-        rate_hit(key); raise bad
+        rate_hit(key)
+        raise bad
     _, code, ts = u.verification_code.split(":")
     if time.time() - int(ts) > 900 or not hmac.compare_digest(code, data.code.strip()):
-        rate_hit(key); raise bad
-    u.hashed_password = get_password_hash(data.new_password); u.verification_code = None
+        rate_hit(key)
+        raise bad
+    u.hashed_password = get_password_hash(data.new_password)
+    u.verification_code = None
     at = int(time.time())
-    db.add(RecordDB(kind="revocation", data=json.dumps({"username": u.username, "at": at}), created_at=now_str())); db.commit()
-    REVOKED[u.username] = at   # sign out every old session
+    db.add(RecordDB(kind="revocation", data=json.dumps({"username": u.username, "at": at}), created_at=now_str()))
+    db.commit()
+    REVOKED[u.username] = at  # sign out every old session
     audit(db, u.username, "PASSWORD_RESET", client_ip(request))
     return {"message": "Password updated. You can now sign in."}
+
 
 @app.post("/api/resend-verification")
 async def resend_verification(data: ResendIn, db=Depends(get_db)):
@@ -1474,7 +1809,8 @@ async def resend_verification(data: ResendIn, db=Depends(get_db)):
     u = db.query(UserDB).filter(UserDB.email == data.email).first()
     if u and not u.is_verified:
         code = str(secrets.randbelow(900000) + 100000)
-        u.verification_code = code; db.commit()
+        u.verification_code = code
+        db.commit()
         await send_verification_email(u.email, code, u.first_name)
     return {"message": "If that account is awaiting verification, a new code has been sent."}
 
@@ -1482,9 +1818,11 @@ async def resend_verification(data: ResendIn, db=Depends(get_db)):
 # ======================= GAME STUDIO WAITLISTS (ReezGames / ClutchCo) =======================
 WAIT_BRANDS = {"ReezGames", "ClutchCo"}
 
+
 class WaitIn(BaseModel):
     email: EmailStr
     brand: str
+
 
 def _wait_rows(db, brand=None):
     out = []
@@ -1493,6 +1831,7 @@ def _wait_rows(db, brand=None):
         if brand is None or d.get("brand") == brand:
             out.append(d)
     return out
+
 
 @app.post("/api/waitlist")
 def waitlist_join(data: WaitIn, request: Request, db=Depends(get_db)):
@@ -1508,6 +1847,7 @@ def waitlist_join(data: WaitIn, request: Request, db=Depends(get_db)):
     db.add(RecordDB(kind="waitlist", data=json.dumps({"email": em, "brand": data.brand, "status": "New"}), created_at=now_str()))
     db.commit()
     return {"message": "You're on the list! We'll email you at launch.", "count": len(rows) + 1}
+
 
 @app.get("/api/waitlist/count")
 def waitlist_count(brand: str, db=Depends(get_db)):
@@ -1530,7 +1870,7 @@ app.include_router(bank_router)
 # games_api.py must sit next to this file. Handles scores, leaderboards and studio feedback.
 from games_api import router as games_router
 app.include_router(games_router)
-Base.metadata.create_all(bind=engine)   # create game_scores / studio_feedback tables on boot
+Base.metadata.create_all(bind=engine)  # create game_scores / studio_feedback tables on boot
 
 
 # ======================= CORS (must be added LAST so it is the outermost middleware) =======================
