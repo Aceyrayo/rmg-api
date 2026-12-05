@@ -1,20 +1,38 @@
-from fastapi import FastAPI, Depends, HTTPException, status, Request, BackgroundTasks, Header
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr
-
-from passlib.context import CryptContext
-from jose import JWTError, jwt
+import asyncio
+from collections import Counter, deque
 from datetime import datetime, timedelta
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from typing import Optional
-import random
-import time
-import httpx
+import hashlib
 from html import escape
+import hmac
+import ipaddress
+import json
 import os
+import random
 import secrets
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+import socket
+import time
+from typing import List, Optional
+from urllib.parse import urlparse
+
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from jose import JWTError, jwt
+import httpx
+from passlib.context import CryptContext
+from pydantic import BaseModel, EmailStr
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    select,
+    text as sql_text,
+)
+from sqlalchemy.orm import declarative_base, sessionmaker
 
 # 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL; local SQLite only outside Render)
 raw_db_url = os.getenv("DATABASE_URL")
