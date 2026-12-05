@@ -1,8 +1,7 @@
 from fastapi import FastAPI, Depends, HTTPException, status, Request, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
-from sqlalchemy import create_engine, Column, Integer, String, Boolean
-from sqlalchemy.orm import declarative_base, sessionmaker
+
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 from datetime import datetime, timedelta
@@ -14,10 +13,19 @@ import httpx
 from html import escape
 import os
 import secrets
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
 
-
-# 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL, fallback to local SQLite)
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./rmg_database.db")
+# 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL; local SQLite only outside Render)
+raw_db_url = os.getenv("DATABASE_URL")
+if raw_db_url is None:
+    if os.getenv("RENDER"):
+        raise RuntimeError("DATABASE_URL is missing in Render Environment")
+    DATABASE_URL = "sqlite:///./rmg_database.db"
+else:
+    DATABASE_URL = raw_db_url.strip()
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is blank in Render Environment")
 
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
