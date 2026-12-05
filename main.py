@@ -10,14 +10,22 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from typing import Optional
 import random
 import time
-import os
+
 import httpx
 from html import escape
+import os
+import secrets
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
 
-# 1. SETUP DATABASE
-SQLALCHEMY_DATABASE_URL = "sqlite:///./rmg_database.db"
+# 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL, fallback to local SQLite)
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./rmg_database.db")
 
-engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
