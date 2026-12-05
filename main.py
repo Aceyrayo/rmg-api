@@ -1873,6 +1873,11 @@ app.include_router(games_router)
 Base.metadata.create_all(bind=engine)  # create game_scores / studio_feedback tables on boot
 
 
+# ======================= KLYNTAR (KYNTAR /IMPORT) =======================
+from kyntar_api import router as kyntar_router
+app.include_router(kyntar_router)
+
+
 # ======================= CORS (must be added LAST so it is the outermost middleware) =======================
 # Allowed origins: localhost, your Vercel URL, any *.vercel.app preview, plus anything in the ALLOWED_ORIGINS env var
 # (comma-separated) - add your custom domain there, e.g. https://www.rmgtechnologies.com
