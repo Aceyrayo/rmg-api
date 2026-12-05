@@ -10,13 +10,11 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from typing import Optional
 import random
 import time
-
 import httpx
 from html import escape
 import os
 import secrets
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+
 
 # 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL, fallback to local SQLite)
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./rmg_database.db")
