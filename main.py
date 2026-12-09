@@ -1878,6 +1878,26 @@ from kyntar_api import router as kyntar_router
 app.include_router(kyntar_router)
 
 
+# ======================= LEDGERCORE (immutable audit ledger) =======================
+from ledgercore_api import router as ledgercore_router
+app.include_router(ledgercore_router)
+
+
+# ======================= PAYOPS (payment orchestration) =======================
+from payops_api import router as payops_router
+app.include_router(payops_router)
+
+
+# ======================= RISKENGINE (fraud/AML/credit risk) =======================
+from risk_engine_api import router as risk_router
+app.include_router(risk_router)
+
+
+# ======================= TREASURYOS (corporate treasury) =======================
+from treasuryos_api import router as treasuryos_router
+app.include_router(treasuryos_router)
+
+
 # ======================= CORS (must be added LAST so it is the outermost middleware) =======================
 # Allowed origins: localhost, your Vercel URL, any *.vercel.app preview, plus anything in the ALLOWED_ORIGINS env var
 # (comma-separated) - add your custom domain there, e.g. https://www.rmgtechnologies.com
