@@ -15,6 +15,7 @@ from main import (
     get_db,
     now_str,
     require_admin,
+    require_defense,
 )
 
 router = APIRouter(prefix="/api/klyntar", tags=["Project Klyntar"])
@@ -206,6 +207,19 @@ def require_klyntar_cleared(
     current_user: UserDB = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    # Require defense role (or admin) to access Klyntar
+    if current_user.role not in ("defense", "admin"):
+        audit(
+            db,
+            current_user.username,
+            "KLYNTAR_ACCESS_DENIED",
+            f"role={current_user.role} path={request.url.path} ip={client_ip(request)}",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Defense access required for Klyntar",
+        )
+
     if current_user.role == "admin":
         return current_user
 

@@ -159,7 +159,7 @@ class UserDB(Base):
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, unique=True, index=True)
     hashed_password = Column(String)
-    role = Column(String, default="client")
+    role = Column(String, default="client")  # client, defense, admin
     first_name = Column(String)
     last_name = Column(String)
     email = Column(String, unique=True, index=True)
@@ -440,12 +440,21 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
         access_token = create_access_token(data={"sub": user.username, "role": user.role})
         audit(db, user.username, "LOGIN", client_ip(request))
 
+        # Determine redirect destination based on role
+        if user.role == "defense":
+            destination = "/klyntar"
+        elif user.role == "admin":
+            destination = "/dashboard"
+        else:
+            destination = "/portal"
+
         return {
             "access_token": access_token,
             "token_type": "bearer",
             "role": user.role,
             "first_name": user.first_name,
-            "email": user.email
+            "email": user.email,
+            "destination": destination
         }
     finally:
         db.close()
@@ -627,6 +636,12 @@ def get_db():
 def require_admin(current_user: UserDB = Depends(get_current_user)):
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
+    return current_user
+
+
+def require_defense(current_user: UserDB = Depends(get_current_user)):
+    if current_user.role not in ("defense", "admin"):
+        raise HTTPException(status_code=403, detail="Defense access required")
     return current_user
 
 
