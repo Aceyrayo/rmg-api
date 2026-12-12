@@ -42,6 +42,7 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    inspect,
     select,
     text as sql_text,
 )
@@ -188,6 +189,7 @@ class InvoiceDB(Base):
     invoice_number = Column(String)
     amount = Column(String)
     date = Column(String)
+    status = Column(String, default="paid")
 
 
 class AuditDB(Base):
@@ -200,6 +202,21 @@ class AuditDB(Base):
 
 
 Base.metadata.create_all(bind=engine)
+
+
+def ensure_invoice_status_column():
+    try:
+        insp = inspect(engine)
+        if insp.has_table("invoices"):
+            cols = {c["name"] for c in insp.get_columns("invoices")}
+            if "status" not in cols:
+                with engine.begin() as conn:
+                    conn.execute(sql_text("ALTER TABLE invoices ADD COLUMN status VARCHAR DEFAULT 'paid'"))
+    except Exception as exc:
+        print(f"[db] invoice status column check skipped: {exc}")
+
+
+ensure_invoice_status_column()
 
 # 3. SETUP SECURITY
 SECRET_KEY = os.getenv("SECRET_KEY", "super-secret-rmg-key-change-this-later")  # set SECRET_KEY in Render env
@@ -235,8 +252,10 @@ def get_current_user(request: Request, token: str = Depends(oauth2_scheme)):
     except JWTError:
         raise credentials_exception
     db = SessionLocal()
-    user = db.query(UserDB).filter(UserDB.username == username).first()
-    db.close()
+    try:
+        user = db.query(UserDB).filter(UserDB.username == username).first()
+    finally:
+        db.close()
     if user is None:
         raise credentials_exception
     if payload.get("iat", 0) < REVOKED.get(username, 0):  # sessions revoked by an admin
@@ -675,6 +694,7 @@ class InvoiceCreate(BaseModel):
     invoice_number: str
     amount: str
     date: str
+    status: str = "paid"
 
 
 class BroadcastForm(BaseModel):
@@ -768,14 +788,14 @@ def admin_delete_message(message_id: int, admin: UserDB = Depends(require_admin)
 def admin_invoices(admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     emails = {u.id: u.email for u in db.query(UserDB).all()}
     return [{"id": i.id, "user_email": emails.get(i.user_id, "deleted user"), "invoice_number": i.invoice_number,
-             "amount": i.amount, "date": i.date} for i in db.query(InvoiceDB).order_by(InvoiceDB.id.desc()).all()]
+             "amount": i.amount, "date": i.date, "status": i.status or "paid"} for i in db.query(InvoiceDB).order_by(InvoiceDB.id.desc()).all()]
 
 
 @app.post("/api/admin/invoices")
 def admin_create_invoice(data: InvoiceCreate, admin: UserDB = Depends(require_admin), db=Depends(get_db)):
     if not db.get(UserDB, data.user_id):
         raise HTTPException(status_code=404, detail="User not found")
-    db.add(InvoiceDB(user_id=data.user_id, invoice_number=data.invoice_number, amount=data.amount, date=data.date))
+    db.add(InvoiceDB(user_id=data.user_id, invoice_number=data.invoice_number, amount=data.amount, date=data.date, status=data.status))
     db.commit()
     audit(db, admin.username, "INVOICE_CREATE", f"{data.invoice_number} ({data.amount})")
     return {"message": "Invoice created"}
@@ -1544,7 +1564,7 @@ def me_subscription(user: UserDB = Depends(get_current_user), db=Depends(get_db)
                 "cancel_at_period_end": bool(sub.cancel_at_period_end),
                 "canceled_at": sub.canceled_at
             }
-    except:
+    except Exception:
         pass
 
     # Fallback to legacy RecordDB
@@ -1926,6 +1946,7 @@ app.include_router(ledgercore_router)
 # ======================= PAYOPS (payment orchestration) =======================
 from payops_api import router as payops_router
 app.include_router(payops_router)
+Base.metadata.create_all(bind=engine)  # create payops_* tables on boot
 
 
 # ======================= RISKENGINE (fraud/AML/credit risk) =======================

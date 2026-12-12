@@ -1,57 +1,62 @@
-"""
-RMG PayOps API - Multi-rail payment orchestration.
-Cards, bank transfers, mobile money, crypto, BNPL - unified API, intelligent routing, automated reconciliation.
-"""
-import asyncio
 import base64
-from datetime import datetime, timedelta
-import hashlib
 import json
 import os
-import re
 import secrets
 import time
-from typing import List, Optional
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response
 import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import Column, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Column, Float, Integer, String, Text, func
 from sqlalchemy.orm import Session
-
-from main import (
-    Base,
-    InvoiceDB,
-    UserDB,
-    audit,
-    engine,
-    get_current_user,
-    get_db,
-    now_str,
-    require_admin,
-)
 
 try:
     import stripe as stripe_sdk
-except ImportError:
+except Exception:
     stripe_sdk = None
 
-router = APIRouter(prefix="/api/payops", tags=["PayOps"])
+try:
+    from main import (
+        Base,
+        UserDB,
+        InvoiceDB,
+        get_db,
+        get_current_user,
+        require_admin,
+        audit,
+        now_str,
+    )
+except ImportError:
+    from database import (
+        Base,
+        UserDB,
+        InvoiceDB,
+        get_db,
+        get_current_user,
+        require_admin,
+        audit,
+        now_str,
+    )
+
+router = APIRouter(prefix="/api/payops", tags=["payops"])
 
 STRIPE_SECRET_KEY = (os.getenv("STRIPE_SECRET_KEY") or "").strip()
 STRIPE_PUBLISHABLE_KEY = (os.getenv("STRIPE_PUBLISHABLE_KEY") or "").strip()
+PAYSTACK_SECRET_KEY = (os.getenv("PAYSTACK_SECRET_KEY") or "").strip()
+
+MPESA_CONSUMER_KEY = (os.getenv("MPESA_CONSUMER_KEY") or "").strip()
+MPESA_CONSUMER_SECRET = (os.getenv("MPESA_CONSUMER_SECRET") or "").strip()
+MPESA_PASSKEY = (os.getenv("MPESA_PASSKEY") or "").strip()
+MPESA_SHORTCODE = (os.getenv("MPESA_SHORTCODE") or "174379").strip()
+MPESA_CALLBACK_URL = (os.getenv("MPESA_CALLBACK_URL") or "").strip()
+MPESA_ENV = (os.getenv("MPESA_ENV") or "sandbox").strip().lower()
+
 if stripe_sdk and STRIPE_SECRET_KEY:
     stripe_sdk.api_key = STRIPE_SECRET_KEY
 
-MPESA_ENV = (os.getenv("MPESA_ENV") or "sandbox").strip().lower()
-MPESA_CONSUMER_KEY = (os.getenv("MPESA_CONSUMER_KEY") or "").strip()
-MPESA_CONSUMER_SECRET = (os.getenv("MPESA_CONSUMER_SECRET") or "").strip()
-MPESA_SHORTCODE = (os.getenv("MPESA_SHORTCODE") or "174379").strip()
-MPESA_PASSKEY = (os.getenv("MPESA_PASSKEY") or "").strip()
-MPESA_CALLBACK_URL = (os.getenv("MPESA_CALLBACK_URL") or "").strip()
-
-PLAN_PRICES_CENTS = {
+PLAN_PRICES_CENTS: Dict[str, int] = {
     "financial_starter": 29900,
     "operations_pro": 19900,
     "studios_indie": 9900,
@@ -63,154 +68,136 @@ PLAN_PRICES_CENTS = {
 # ──────────────────────────────────────────────────────────────────────
 
 class PayOpsProcessorDB(Base):
-    """Payment processors integrated into the orchestration layer."""
     __tablename__ = "payops_processors"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    name = Column(String)  # Stripe, Adyen, M-Pesa, Flutterwave, etc.
-    type = Column(String)  # card | bank_transfer | mobile_money | crypto | bnpl | local_scheme
-    region = Column(String)  # global | kenya | nigeria | eu | us | etc.
-    api_credentials = Column(Text)  # encrypted JSON
-    webhook_secret = Column(String)
-    status = Column(String, default="Active")  # Active | Paused | Deprecated
-    success_rate = Column(Float, default=0.0)  # 0-1
-    avg_latency_ms = Column(Integer, default=0)
-    cost_per_tx_usd = Column(Float, default=0.0)
-    cost_pct = Column(Float, default=0.0)
-    supported_currencies = Column(Text, default="[]")  # JSON array
-    supported_methods = Column(Text, default="[]")  # JSON array
-    created_at = Column(String)
-    updated_at = Column(String)
+    owner_id = Column(Integer, index=True, nullable=True)
+    name = Column(String(120), unique=True, index=True)
+    type = Column(String(40), index=True)
+    region = Column(String(60), default="global")
+    status = Column(String(24), default="Active")
+    cost_pct = Column(Float, default=2.9)
+    cost_per_tx_usd = Column(Float, default=0.30)
+    success_rate = Column(Float, default=98.5)
+    avg_latency_ms = Column(Integer, default=250)
+    supported_currencies = Column(Text, default='["KES","USD"]')
+    supported_methods = Column(Text, default='["card","mobile_money","bank_transfer"]')
+    api_credentials = Column(Text, default="{}")
+    created_at = Column(String(40))
 
 
 class PayOpsRoutingRuleDB(Base):
-    """Intelligent routing rules for transaction optimization."""
     __tablename__ = "payops_routing_rules"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    name = Column(String)
-    priority = Column(Integer, default=100)  # lower = higher priority
-    conditions = Column(Text)  # JSON: bin_prefix, amount_min, amount_max, currency, country, risk_score_max
-    processor_ids = Column(Text)  # JSON array of processor IDs in fallback order
-    strategy = Column(String, default="highest_success")  # lowest_cost | highest_success | lowest_latency | geo_affinity | custom
-    ab_test_weight = Column(Float, default=0.0)  # for A/B testing
-    status = Column(String, default="Active")
-    created_at = Column(String)
-    updated_at = Column(String)
+    owner_id = Column(Integer, index=True, nullable=True)
+    name = Column(String(140), index=True)
+    priority = Column(Integer, default=100, index=True)
+    strategy = Column(String(40), default="geo_affinity")
+    status = Column(String(24), default="Active")
+    conditions = Column(Text, default="{}")
+    processor_ids = Column(Text, default="[]")
+    created_at = Column(String(40))
 
 
 class PayOpsTransactionDB(Base):
-    """Unified transaction log across all payment rails."""
     __tablename__ = "payops_transactions"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    reference = Column(String, unique=True, index=True)
-    processor_id = Column(Integer, ForeignKey("payops_processors.id"), nullable=True)
-    processor_reference = Column(String)
-    amount = Column(Float)
-    currency = Column(String)
-    method = Column(String)  # card | bank_transfer | mobile_money | mpesa | paypal | crypto | bnpl
-    status = Column(String)  # pending | authorized | captured | settled | failed | refunded | disputed
-    customer_email = Column(String)
-    customer_ip = Column(String)
+    owner_id = Column(Integer, index=True)
+    reference = Column(String(80), unique=True, index=True)
+    processor_id = Column(Integer, index=True, nullable=True)
+    processor_reference = Column(String(120), nullable=True)
+    amount = Column(Float, nullable=False)
+    currency = Column(String(12), default="KES")
+    method = Column(String(40), default="card")
+    status = Column(String(24), default="pending", index=True)
+    customer_email = Column(String(160), nullable=True)
+    customer_ip = Column(String(64), nullable=True)
     risk_score = Column(Float, default=0.0)
     fees = Column(Float, default=0.0)
-    net_amount = Column(Float)
-    tx_metadata = Column(Text, default="{}")  # JSON: bin, issuer, 3ds, checkout_request_id, etc.
-    created_at = Column(String, index=True)
-    settled_at = Column(String, nullable=True)
+    net_amount = Column(Float, default=0.0)
+    tx_metadata = Column(Text, default="{}")
+    created_at = Column(String(40), index=True)
+    settled_at = Column(String(40), nullable=True)
 
 
 class PayOpsReconciliationDB(Base):
-    """Automated daily settlement reconciliation."""
     __tablename__ = "payops_reconciliations"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    processor_id = Column(Integer, ForeignKey("payops_processors.id"))
-    date = Column(String, index=True)
-    processor_report = Column(Text)  # JSON: processor's settlement report
-    internal_ledger = Column(Text)  # JSON: our calculated totals
-    status = Column(String)  # matched | mismatched | pending_review
-    discrepancies = Column(Text, default="[]")  # JSON array of discrepancy objects
-    resolved_at = Column(String, nullable=True)
-    created_at = Column(String)
+    owner_id = Column(Integer, index=True)
+    processor_id = Column(Integer, index=True)
+    date = Column(String(20), index=True)
+    processor_report = Column(Text, default="{}")
+    internal_ledger = Column(Text, default="{}")
+    status = Column(String(24), default="matched")
+    discrepancies = Column(Text, default="[]")
+    created_at = Column(String(40))
+    resolved_at = Column(String(40), nullable=True)
 
 
 class PayOpsDisputeDB(Base):
-    """Chargeback and dispute management."""
     __tablename__ = "payops_disputes"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    transaction_id = Column(Integer, ForeignKey("payops_transactions.id"))
-    processor_dispute_id = Column(String)
-    reason = Column(String)  # fraud | product_not_received | not_as_described | duplicate | other
-    amount = Column(Float)
-    currency = Column(String)
-    status = Column(String, default="open")  # open | under_review | won | lost | accepted
-    evidence = Column(Text, default="[]")  # JSON array
-    evidence_deadline = Column(String)
-    resolved_at = Column(String, nullable=True)
-    created_at = Column(String)
+    owner_id = Column(Integer, index=True)
+    transaction_id = Column(Integer, index=True, nullable=True)
+    processor_dispute_id = Column(String(120), nullable=True)
+    reason = Column(String(160), default="general")
+    amount = Column(Float, default=0.0)
+    currency = Column(String(12), default="USD")
+    status = Column(String(24), default="open")
+    evidence = Column(Text, default="[]")
+    evidence_deadline = Column(String(40), nullable=True)
+    created_at = Column(String(40))
+    resolved_at = Column(String(40), nullable=True)
 
 
 class PayOpsPayoutDB(Base):
-    """Mass payout orchestration."""
     __tablename__ = "payops_payouts"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    reference = Column(String, unique=True, index=True)
-    processor_id = Column(Integer, ForeignKey("payops_processors.id"))
-    batch_reference = Column(String)
-    total_amount = Column(Float)
-    currency = Column(String)
-    recipient_count = Column(Integer)
-    status = Column(String, default="pending")  # pending | processing | completed | failed | partial
-    recipients = Column(Text)  # JSON array: [{email, amount, currency, method, reference}]
+    owner_id = Column(Integer, index=True)
+    reference = Column(String(80), unique=True, index=True)
+    processor_id = Column(Integer, index=True)
+    batch_reference = Column(String(80), index=True)
+    total_amount = Column(Float, default=0.0)
+    currency = Column(String(12), default="KES")
+    recipient_count = Column(Integer, default=0)
+    status = Column(String(24), default="pending")
+    recipients = Column(Text, default="[]")
     completed_count = Column(Integer, default=0)
     failed_count = Column(Integer, default=0)
-    created_at = Column(String)
-    completed_at = Column(String, nullable=True)
+    created_at = Column(String(40))
+    completed_at = Column(String(40), nullable=True)
 
 
 class PayOpsPaymentMethodDB(Base):
-    """Saved payment methods for customers."""
     __tablename__ = "payops_payment_methods"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    type = Column(String)  # card | mpesa | paypal | bank_transfer
-    processor_id = Column(Integer, ForeignKey("payops_processors.id"), nullable=True)
-    stripe_payment_method_id = Column(String, nullable=True)
-    stripe_setup_intent_id = Column(String, nullable=True)
-    details = Column(Text, default="{}")  # JSON: last4, brand, phone, email, bank_name, account_number, etc.
-    is_default = Column(Integer, default=0)  # 0 | 1
-    status = Column(String, default="active")  # active | expired | removed
-    created_at = Column(String)
-    updated_at = Column(String)
+    owner_id = Column(Integer, index=True)
+    type = Column(String(32), index=True)
+    stripe_payment_method_id = Column(String(120), nullable=True)
+    details = Column(Text, default="{}")
+    is_default = Column(Integer, default=0)
+    status = Column(String(24), default="active")
+    created_at = Column(String(40))
+    updated_at = Column(String(40))
 
 
 class PayOpsSubscriptionDB(Base):
-    """Customer subscriptions managed via PayOps."""
     __tablename__ = "payops_subscriptions"
     id = Column(Integer, primary_key=True, index=True)
-    owner_id = Column(Integer, ForeignKey("users.id"))
-    plan_id = Column(String)  # financial_starter, operations_pro, etc.
-    stripe_subscription_id = Column(String, nullable=True)
-    stripe_customer_id = Column(String, nullable=True)
-    payment_method_id = Column(Integer, ForeignKey("payops_payment_methods.id"), nullable=True)
-    status = Column(String, default="incomplete")  # incomplete | active | past_due | canceled | trialing
-    current_period_start = Column(String, nullable=True)
-    current_period_end = Column(String, nullable=True)
+    owner_id = Column(Integer, index=True)
+    plan_id = Column(String(60), index=True)
+    stripe_customer_id = Column(String(120), nullable=True)
+    payment_method_id = Column(Integer, nullable=True)
+    status = Column(String(24), default="incomplete")
+    amount_cents = Column(Integer, default=0)
+    currency = Column(String(12), default="usd")
+    interval = Column(String(20), default="month")
+    current_period_start = Column(String(40), nullable=True)
+    current_period_end = Column(String(40), nullable=True)
     cancel_at_period_end = Column(Integer, default=0)
-    canceled_at = Column(String, nullable=True)
-    amount_cents = Column(Integer)
-    currency = Column(String, default="usd")
-    interval = Column(String, default="month")
+    canceled_at = Column(String(40), nullable=True)
     tx_metadata = Column(Text, default="{}")
-    created_at = Column(String)
-    updated_at = Column(String)
-
-
-Base.metadata.create_all(bind=engine)
+    created_at = Column(String(40))
+    updated_at = Column(String(40))
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -219,66 +206,85 @@ Base.metadata.create_all(bind=engine)
 
 class ProcessorIn(BaseModel):
     name: str
-    type: str  # card | bank_transfer | mobile_money | crypto | bnpl | local_scheme
-    region: str = "global"
-    api_credentials: dict
-    webhook_secret: str = ""
-    supported_currencies: List[str] = []
-    supported_methods: List[str] = []
-    cost_per_tx_usd: float = 0.0
-    cost_pct: float = 0.0
+    type: str = "card"
+    region: str = "kenya"
+    status: str = "Active"
+    cost_pct: float = 2.9
+    cost_per_tx_usd: float = 0.30
+    success_rate: float = 98.5
+    avg_latency_ms: int = 250
+    supported_currencies: List[str] = ["KES", "USD"]
+    supported_methods: List[str] = ["card", "mobile_money", "bank_transfer"]
+    api_credentials: Dict[str, Any] = {}
 
 
 class RoutingRuleIn(BaseModel):
     name: str
     priority: int = 100
-    conditions: dict  # bin_prefix, amount_min, amount_max, currency, country, risk_score_max
-    processor_ids: List[int]
-    strategy: str = "highest_success"
-    ab_test_weight: float = 0.0
+    strategy: str = "geo_affinity"
+    status: str = "Active"
+    conditions: Dict[str, Any] = {}
+    processor_ids: List[int] = []
+
+
+class RoutingEvalIn(BaseModel):
+    amount: float
+    currency: str = "KES"
+    method: str = "card"
+    region: str = "kenya"
+    country: str = "KE"
+    bin_prefix: str = ""
+    risk_score: float = 0.0
 
 
 class TransactionIn(BaseModel):
     amount: float
-    currency: str
-    method: str  # card | bank_transfer | mobile_money | crypto | bnpl
-    customer_email: str
-    customer_ip: str = ""
-    metadata: dict = {}
-    processor_hint: Optional[int] = None
-
-
-class PayoutIn(BaseModel):
-    processor_id: int
-    currency: str
-    recipients: List[dict]
+    currency: str = "KES"
+    method: str = "card"
+    customer_email: Optional[str] = None
+    customer_ip: Optional[str] = None
+    metadata: Dict[str, Any] = {}
 
 
 class ReconciliationIn(BaseModel):
     processor_id: int
     date: str
-    processor_report: dict
+    processor_report: Dict[str, Any] = {}
+
+
+class PayoutIn(BaseModel):
+    processor_id: int
+    currency: str = "KES"
+    recipients: List[Dict[str, Any]]
 
 
 class PaymentMethodIn(BaseModel):
-    type: str  # card | mpesa | paypal | bank_transfer
+    type: str
     stripe_payment_method_id: Optional[str] = None
-    details: dict = {}
+    details: Dict[str, Any] = {}
     set_as_default: bool = False
 
 
 class MpesaVerifyIn(BaseModel):
     phone_number: str
-    amount: Optional[int] = 10
+    amount: Optional[float] = 10.0
+
+
+class PaystackInitIn(BaseModel):
+    amount: float
+    currency: str = "KES"
+    email: str
+    callback_url: Optional[str] = None
+    metadata: Dict[str, Any] = {}
 
 
 class SubscriptionCreateIn(BaseModel):
     plan_id: str
-    payment_method_type: str  # card | mpesa | paypal | bank_transfer
+    payment_method_type: str = "card"
     payment_method_id: Optional[int] = None
     phone_number: Optional[str] = None
     paypal_email: Optional[str] = None
-    bank_details: Optional[dict] = None
+    bank_details: Optional[Dict[str, Any]] = None
 
 
 class CheckoutRequestIn(BaseModel):
@@ -294,199 +300,200 @@ class MpesaCheckoutIn(BaseModel):
 
 class PaypalCheckoutIn(BaseModel):
     plan_id: str
-    paypal_email: Optional[str] = None
+    paypal_email: str
 
 
 # ──────────────────────────────────────────────────────────────────────
-# HELPERS (STRIPE, DARAJA M-PESA, ROUTING)
+# HELPERS & ROUTING ENGINE
 # ──────────────────────────────────────────────────────────────────────
 
-def _normalize_kenya_phone(raw_phone: str) -> str:
-    phone = re.sub(r"[\s\-\(\)]", "", (raw_phone or "").strip())
-    if phone.startswith("+254"):
-        phone = phone[1:]
-    elif phone.startswith("07") or phone.startswith("01"):
-        phone = "254" + phone[1:]
-    elif len(phone) == 9 and (phone.startswith("7") or phone.startswith("1")):
-        phone = "254" + phone
-    if not re.match(r"^254[17]\d{8}$", phone):
-        raise HTTPException(status_code=400, detail="Enter a valid Safaricom number (+254 7XX XXX XXX or 07XX XXX XXX)")
-    return phone
+def _get_processor(db: Session, processor_id: int, user: UserDB) -> PayOpsProcessorDB:
+    proc = db.get(PayOpsProcessorDB, processor_id)
+    if not proc:
+        raise HTTPException(status_code=404, detail="Processor not found")
+    return proc
 
 
-def _mpesa_base_url() -> str:
-    return "https://api.safaricom.co.ke" if MPESA_ENV == "production" else "https://sandbox.safaricom.co.ke"
+def _normalize_kenya_phone(raw: str) -> str:
+    digits = "".join(ch for ch in (raw or "") if ch.isdigit())
+    if digits.startswith("254") and len(digits) == 12:
+        return digits
+    if digits.startswith("0") and len(digits) == 10:
+        return "254" + digits[1:]
+    if len(digits) == 9 and digits[0] in ("1", "7"):
+        return "254" + digits
+    raise HTTPException(status_code=400, detail="Enter a valid Kenyan phone number (e.g. +2547XXXXXXXX or 07XXXXXXXX)")
 
 
-async def _get_mpesa_token() -> str:
-    if not MPESA_CONSUMER_KEY or not MPESA_CONSUMER_SECRET:
-        raise RuntimeError("Daraja credentials not configured")
-    auth_bytes = f"{MPESA_CONSUMER_KEY}:{MPESA_CONSUMER_SECRET}".encode("utf-8")
-    basic_auth = base64.b64encode(auth_bytes).decode("utf-8")
-    url = f"{_mpesa_base_url()}/oauth/v1/generate?grant_type=client_credentials"
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.get(url, headers={"Authorization": f"Basic {basic_auth}"})
-    if resp.status_code != 200:
-        raise RuntimeError(f"Daraja token error {resp.status_code}: {resp.text[:200]}")
-    token = resp.json().get("access_token")
-    if not token:
-        raise RuntimeError("Missing access_token from Daraja")
-    return token
+def _format_pm_details(pm_type: str, d: dict) -> str:
+    if pm_type == "card":
+        brand = d.get("brand") or "Card"
+        last4 = d.get("last4") or "4242"
+        exp = f" · {d['exp_month']}/{d['exp_year']}" if d.get("exp_month") and d.get("exp_year") else (f" · {d['expiry']}" if d.get("expiry") else "")
+        return f"{brand} •••• {last4}{exp}"
+    if pm_type == "mpesa":
+        return f"Safaricom M-Pesa · {d.get('phone') or ''}"
+    if pm_type == "paypal":
+        return f"PayPal · {d.get('email') or ''}"
+    if pm_type == "bank_transfer":
+        bank = d.get("bank_name") or "Bank"
+        last4 = d.get("last4") or (str(d.get("account_number") or "")[-4:])
+        curr = d.get("currency") or ""
+        return f"{bank} •••• {last4} ({curr})".strip()
+    return str(d)
 
 
 async def _initiate_mpesa_stk_push(phone_254: str, amount_kes: int, account_ref: str, desc: str) -> dict:
-    """Send Daraja STK push when configured; fall back cleanly in unconfigured dev environments."""
-    amount_int = max(1, int(round(float(amount_kes))))
-    if MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET and MPESA_PASSKEY and MPESA_CALLBACK_URL:
-        token = await _get_mpesa_token()
-        timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
-        password = base64.b64encode(f"{MPESA_SHORTCODE}{MPESA_PASSKEY}{timestamp}".encode("utf-8")).decode("utf-8")
-        payload = {
-            "BusinessShortCode": MPESA_SHORTCODE,
-            "Password": password,
-            "Timestamp": timestamp,
-            "TransactionType": "CustomerPayBillOnline",
-            "Amount": amount_int,
-            "PartyA": phone_254,
-            "PartyB": MPESA_SHORTCODE,
-            "PhoneNumber": phone_254,
-            "CallBackURL": MPESA_CALLBACK_URL,
-            "AccountReference": (account_ref or "RMG")[:12],
-            "TransactionDesc": (desc or "RMG Payment")[:13],
+    checkout_id = f"ws_CO_{int(time.time() * 1000)}_{secrets.token_hex(4)}"
+    if not (MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET and MPESA_PASSKEY):
+        return {
+            "mode": "sandbox_fallback",
+            "checkout_request_id": checkout_id,
+            "message": f"Simulated STK push sent to +{phone_254} for KES {amount_kes}.",
         }
-        url = f"{_mpesa_base_url()}/mpesa/stkpush/v1/processrequest"
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                json=payload,
-            )
-        data = resp.json() if resp.content else {}
-        if resp.status_code != 200 or str(data.get("ResponseCode", "")) != "0":
-            err_msg = data.get("errorMessage") or data.get("ResponseDescription") or f"STK push failed ({resp.status_code})"
-            raise HTTPException(status_code=400, detail=err_msg)
+
+    base_url = "https://api.safaricom.co.ke" if MPESA_ENV == "production" else "https://sandbox.safaricom.co.ke"
+    timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    password = base64.b64encode(f"{MPESA_SHORTCODE}{MPESA_PASSKEY}{timestamp}".encode()).decode()
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        tok_resp = await client.get(
+            f"{base_url}/oauth/v1/generate?grant_type=client_credentials",
+            auth=(MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET),
+        )
+        token = (tok_resp.json() or {}).get("access_token")
+        if not token:
+            raise HTTPException(status_code=502, detail="Failed to obtain M-Pesa OAuth token")
+
+        stk_resp = await client.post(
+            f"{base_url}/mpesa/stkpush/v1/processrequest",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={
+                "BusinessShortCode": MPESA_SHORTCODE,
+                "Password": password,
+                "Timestamp": timestamp,
+                "TransactionType": "CustomerPayBillOnline",
+                "Amount": int(max(1, amount_kes)),
+                "PartyA": phone_254,
+                "PartyB": MPESA_SHORTCODE,
+                "PhoneNumber": phone_254,
+                "CallBackURL": MPESA_CALLBACK_URL or "https://example.com/api/payops/mpesa/callback",
+                "AccountReference": account_ref[:12],
+                "TransactionDesc": desc[:13],
+            },
+        )
+        stk_body = stk_resp.json() or {}
+        if stk_resp.status_code != 200 or stk_body.get("ResponseCode") != "0":
+            raise HTTPException(status_code=400, detail=stk_body.get("errorMessage") or stk_body.get("ResponseDescription") or "STK push failed")
+
         return {
             "mode": "daraja_live",
-            "checkout_request_id": data.get("CheckoutRequestID") or f"ws_CO_{secrets.token_hex(8)}",
-            "merchant_request_id": data.get("MerchantRequestID") or f"mr_{secrets.token_hex(8)}",
-            "message": data.get("CustomerMessage") or "STK push sent. Enter your M-Pesa PIN on your phone.",
+            "checkout_request_id": stk_body.get("CheckoutRequestID") or checkout_id,
+            "message": stk_body.get("CustomerMessage") or f"STK push sent to +{phone_254}. Enter M-Pesa PIN.",
         }
 
-    return {
-        "mode": "sandbox_simulated",
-        "checkout_request_id": f"ws_CO_{secrets.token_hex(8)}",
-        "merchant_request_id": f"mr_{secrets.token_hex(8)}",
-        "message": "STK push prompt dispatched to Safaricom line. Enter your M-Pesa PIN to authorize.",
-    }
 
+def _activate_subscription_and_invoice(db: Session, user: UserDB, sub: PayOpsSubscriptionDB, amount_cents: int, method_label: str) -> str:
+    now_dt = datetime.utcnow()
+    sub.status = "active"
+    sub.current_period_start = now_dt.strftime("%Y-%m-%d")
+    sub.current_period_end = (now_dt + timedelta(days=30)).strftime("%Y-%m-%d")
+    sub.updated_at = now_str()
 
-def _get_processor(db: Session, processor_id: int, user: UserDB):
-    p = db.get(PayOpsProcessorDB, processor_id)
-    if not p or (p.owner_id != user.id and user.role != "admin"):
-        raise HTTPException(status_code=404, detail="Processor not found")
-    return p
+    inv_num = f"INV-{int(time.time())}-{secrets.token_hex(2).upper()}"
+    inv = InvoiceDB(
+        user_id=user.id,
+        invoice_number=inv_num,
+        date=now_dt.strftime("%b %d, %Y"),
+        amount=f"${amount_cents / 100:.2f}",
+        status="paid",
+    )
+    db.add(inv)
+    db.commit()
+    audit(db, user.username, "PAYOPS_SUB_ACTIVE", f"{sub.plan_id} via {method_label} ({inv_num})")
+    return inv_num
 
 
 def _match_routing_rule(rules: List[PayOpsRoutingRuleDB], tx: dict) -> Optional[PayOpsRoutingRuleDB]:
+    tx_currency = (tx.get("currency") or "").upper()
+    tx_region = (tx.get("region") or "global").lower()
+    tx_country = (tx.get("country") or "").upper()
+    tx_method = (tx.get("method") or "").lower()
+
     for rule in rules:
         cond = json.loads(rule.conditions or "{}")
         match = True
-        if cond.get("bin_prefix") and not tx.get("bin", "").startswith(cond["bin_prefix"]):
+
+        if cond.get("bin_prefix") and not str(tx.get("bin", "")).startswith(str(cond["bin_prefix"])):
             match = False
-        if cond.get("amount_min") is not None and tx["amount"] < cond["amount_min"]:
+        if cond.get("amount_min") is not None and tx["amount"] < float(cond["amount_min"]):
             match = False
-        if cond.get("amount_max") is not None and tx["amount"] > cond["amount_max"]:
+        if cond.get("amount_max") is not None and tx["amount"] > float(cond["amount_max"]):
             match = False
-        if cond.get("currency") and tx["currency"] != cond["currency"]:
+
+        allowed_currencies = [c.upper() for c in (cond.get("currencies") or ([cond["currency"]] if cond.get("currency") else []))]
+        if allowed_currencies and tx_currency not in allowed_currencies:
             match = False
-        if cond.get("country") and tx.get("country") != cond["country"]:
+
+        allowed_regions = [r.lower() for r in (cond.get("regions") or ([cond["region"]] if cond.get("region") else []))]
+        if allowed_regions and tx_region not in allowed_regions and "global" not in allowed_regions:
             match = False
-        if cond.get("risk_score_max") is not None and tx.get("risk_score", 0) > cond["risk_score_max"]:
+
+        if cond.get("country") and tx_country != str(cond["country"]).upper():
             match = False
+
+        allowed_methods = [m.lower() for m in (cond.get("methods") or ([cond["method"]] if cond.get("method") else []))]
+        if allowed_methods and tx_method not in allowed_methods:
+            match = False
+
+        if cond.get("risk_score_max") is not None and float(tx.get("risk_score", 0.0)) > float(cond["risk_score_max"]):
+            match = False
+
         if match:
             return rule
     return None
 
 
 def _select_processor(rule: PayOpsRoutingRuleDB, tx: dict, processors: List[PayOpsProcessorDB]) -> Optional[PayOpsProcessorDB]:
-    available = [p for p in processors if p.id in json.loads(rule.processor_ids or "[]") and p.status == "Active"]
+    ordered_ids = json.loads(rule.processor_ids or "[]")
+    proc_map = {p.id: p for p in processors if p.status == "Active"}
+    available = [proc_map[pid] for pid in ordered_ids if pid in proc_map]
     if not available:
         return None
-    if rule.strategy == "lowest_cost":
-        return min(available, key=lambda p: p.cost_per_tx_usd + tx["amount"] * p.cost_pct / 100)
-    if rule.strategy == "highest_success":
-        return max(available, key=lambda p: p.success_rate)
-    if rule.strategy == "lowest_latency":
-        return min(available, key=lambda p: p.avg_latency_ms)
+
+    tx_region = (tx.get("region") or "global").lower()
+    tx_currency = (tx.get("currency") or "").upper()
+
     if rule.strategy == "geo_affinity":
-        tx_region = tx.get("region", "global")
         for p in available:
-            if p.region == tx_region or p.region == "global":
+            supported_curr = [c.upper() for c in json.loads(p.supported_currencies or "[]")]
+            if (p.region or "").lower() == tx_region and (not supported_curr or not tx_currency or tx_currency in supported_curr):
                 return p
+        for p in available:
+            if (p.region or "").lower() in (tx_region, "global"):
+                return p
+    elif rule.strategy == "lowest_cost":
+        return min(available, key=lambda p: (p.cost_per_tx_usd or 0.0) + (tx["amount"] * (p.cost_pct or 0.0) / 100.0))
+    elif rule.strategy == "highest_success":
+        return max(available, key=lambda p: p.success_rate or 0.0)
+    elif rule.strategy == "lowest_latency":
+        return min(available, key=lambda p: p.avg_latency_ms or 999999)
+
     return available[0]
 
 
-def _format_pm_details(pm_type: str, details_dict: dict) -> str:
-    if pm_type == "card":
-        brand = details_dict.get("brand") or "Card"
-        last4 = details_dict.get("last4") or "••••"
-        return f"{str(brand).title()} •••• {last4}"
-    if pm_type == "mpesa":
-        phone = details_dict.get("phone") or details_dict.get("phone_number") or ""
-        return f"Safaricom M-Pesa · {phone}"
-    if pm_type == "paypal":
-        email = details_dict.get("email") or ""
-        return f"PayPal · {email}"
-    if pm_type == "bank_transfer":
-        bank = details_dict.get("bank_name") or "Bank Account"
-        last4 = details_dict.get("last4") or str(details_dict.get("account_number") or "")[-4:]
-        rail = details_dict.get("transfer_type") or "Local / SWIFT"
-        return f"{bank} •••• {last4} ({rail})"
-    return json.dumps(details_dict)
-
-
 # ──────────────────────────────────────────────────────────────────────
-# PROCESSOR MANAGEMENT & ROUTING RULES
+# PROCESSORS & ROUTING RULES
 # ──────────────────────────────────────────────────────────────────────
-
-@router.post("/processors")
-def add_processor(data: ProcessorIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role != "admin" and db.query(PayOpsProcessorDB).filter(PayOpsProcessorDB.owner_id == user.id).count() >= 20:
-        raise HTTPException(status_code=400, detail="Processor limit reached (20 per account)")
-    p = PayOpsProcessorDB(
-        owner_id=user.id if user.role != "admin" else None,
-        name=data.name,
-        type=data.type,
-        region=data.region,
-        api_credentials=json.dumps(data.api_credentials),
-        webhook_secret=data.webhook_secret or secrets.token_hex(32),
-        supported_currencies=json.dumps(data.supported_currencies),
-        supported_methods=json.dumps(data.supported_methods),
-        cost_per_tx_usd=data.cost_per_tx_usd,
-        cost_pct=data.cost_pct,
-        status="Active",
-        created_at=now_str(),
-        updated_at=now_str(),
-    )
-    db.add(p)
-    db.commit()
-    audit(db, user.username, "PAYOPS_PROCESSOR_ADD", data.name)
-    return {"id": p.id, "name": p.name, "type": p.type, "status": p.status}
-
 
 @router.get("/processors")
 def list_processors(user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role == "admin":
-        procs = db.query(PayOpsProcessorDB).order_by(PayOpsProcessorDB.id.desc()).all()
-    else:
-        procs = db.query(PayOpsProcessorDB).filter(
-            (PayOpsProcessorDB.owner_id == user.id) | (PayOpsProcessorDB.owner_id.is_(None))
-        ).order_by(PayOpsProcessorDB.id.desc()).all()
+    procs = db.query(PayOpsProcessorDB).order_by(PayOpsProcessorDB.id).all()
     return [
         {
             "id": p.id, "name": p.name, "type": p.type, "region": p.region,
-            "status": p.status, "success_rate": p.success_rate, "avg_latency_ms": p.avg_latency_ms,
-            "cost_per_tx_usd": p.cost_per_tx_usd, "cost_pct": p.cost_pct,
+            "status": p.status, "cost_pct": p.cost_pct, "cost_per_tx_usd": p.cost_per_tx_usd,
+            "success_rate": p.success_rate, "avg_latency_ms": p.avg_latency_ms,
             "supported_currencies": json.loads(p.supported_currencies or "[]"),
             "supported_methods": json.loads(p.supported_methods or "[]"),
             "created_at": p.created_at,
@@ -495,98 +502,94 @@ def list_processors(user: UserDB = Depends(get_current_user), db: Session = Depe
     ]
 
 
-@router.patch("/processors/{processor_id}")
-def update_processor(processor_id: int, data: ProcessorIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
-    p = _get_processor(db, processor_id, user)
-    p.name = data.name
-    p.type = data.type
-    p.region = data.region
-    p.api_credentials = json.dumps(data.api_credentials)
-    p.webhook_secret = data.webhook_secret or p.webhook_secret
-    p.supported_currencies = json.dumps(data.supported_currencies)
-    p.supported_methods = json.dumps(data.supported_methods)
-    p.cost_per_tx_usd = data.cost_per_tx_usd
-    p.cost_pct = data.cost_pct
-    p.updated_at = now_str()
-    db.commit()
-    audit(db, user.username, "PAYOPS_PROCESSOR_UPDATE", p.name)
-    return {"message": "Processor updated"}
-
-
-@router.post("/processors/{processor_id}/test")
-async def test_processor(processor_id: int, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
-    p = _get_processor(db, processor_id, user)
-    t0 = time.time()
-    try:
-        await asyncio.sleep(0.1)
-        latency = int((time.time() - t0) * 1000)
-        p.avg_latency_ms = int((p.avg_latency_ms * 0.9) + (latency * 0.1))
-        p.success_rate = min(1.0, p.success_rate * 0.99 + 0.01)
-        p.updated_at = now_str()
-        db.commit()
-        return {"status": "ok", "latency_ms": latency, "success_rate": p.success_rate}
-    except Exception as e:
-        p.success_rate = max(0.0, p.success_rate * 0.9)
-        p.updated_at = now_str()
-        db.commit()
-        return {"status": "error", "error": str(e)}
-
-
-@router.post("/routing-rules")
-def create_routing_rule(data: RoutingRuleIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
-    rule = PayOpsRoutingRuleDB(
-        owner_id=user.id if user.role != "admin" else None,
-        name=data.name,
-        priority=data.priority,
-        conditions=json.dumps(data.conditions),
-        processor_ids=json.dumps(data.processor_ids),
-        strategy=data.strategy,
-        ab_test_weight=data.ab_test_weight,
-        status="Active",
+@router.post("/processors")
+def create_processor(data: ProcessorIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
+    if db.query(PayOpsProcessorDB).filter(PayOpsProcessorDB.name == data.name).first():
+        raise HTTPException(status_code=400, detail="Processor name already exists")
+    proc = PayOpsProcessorDB(
+        owner_id=user.id,
+        name=data.name.strip(),
+        type=data.type,
+        region=data.region.lower().strip(),
+        status=data.status,
+        cost_pct=data.cost_pct,
+        cost_per_tx_usd=data.cost_per_tx_usd,
+        success_rate=data.success_rate,
+        avg_latency_ms=data.avg_latency_ms,
+        supported_currencies=json.dumps([c.upper() for c in data.supported_currencies]),
+        supported_methods=json.dumps([m.lower() for m in data.supported_methods]),
+        api_credentials=json.dumps(data.api_credentials or {}),
         created_at=now_str(),
-        updated_at=now_str(),
     )
-    db.add(rule)
+    db.add(proc)
     db.commit()
-    audit(db, user.username, "PAYOPS_ROUTING_RULE_CREATE", data.name)
-    return {"id": rule.id, "name": rule.name, "priority": rule.priority, "strategy": rule.strategy}
+    db.refresh(proc)
+    audit(db, user.username, "PAYOPS_PROCESSOR_CREATE", f"{proc.name} ({proc.region})")
+    return {"id": proc.id, "name": proc.name, "status": proc.status}
 
 
 @router.get("/routing-rules")
 def list_routing_rules(user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role == "admin":
-        rules = db.query(PayOpsRoutingRuleDB).order_by(PayOpsRoutingRuleDB.priority).all()
-    else:
-        rules = db.query(PayOpsRoutingRuleDB).filter(
-            (PayOpsRoutingRuleDB.owner_id == user.id) | (PayOpsRoutingRuleDB.owner_id.is_(None))
-        ).order_by(PayOpsRoutingRuleDB.priority).all()
+    rules = db.query(PayOpsRoutingRuleDB).filter(
+        (PayOpsRoutingRuleDB.owner_id == user.id) | (PayOpsRoutingRuleDB.owner_id.is_(None))
+    ).order_by(PayOpsRoutingRuleDB.priority).all()
     return [
         {
-            "id": r.id, "name": r.name, "priority": r.priority,
-            "conditions": json.loads(r.conditions or "{}"),
-            "processor_ids": json.loads(r.processor_ids or "[]"),
-            "strategy": r.strategy, "ab_test_weight": r.ab_test_weight,
-            "status": r.status, "created_at": r.created_at,
+            "id": r.id, "name": r.name, "priority": r.priority, "strategy": r.strategy,
+            "status": r.status, "conditions": json.loads(r.conditions or "{}"),
+            "processor_ids": json.loads(r.processor_ids or "[]"), "created_at": r.created_at,
         }
         for r in rules
     ]
 
 
-@router.patch("/routing-rules/{rule_id}")
-def update_routing_rule(rule_id: int, data: RoutingRuleIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
-    rule = db.get(PayOpsRoutingRuleDB, rule_id)
-    if not rule or (rule.owner_id != user.id and user.role != "admin"):
-        raise HTTPException(status_code=404, detail="Routing rule not found")
-    rule.name = data.name
-    rule.priority = data.priority
-    rule.conditions = json.dumps(data.conditions)
-    rule.processor_ids = json.dumps(data.processor_ids)
-    rule.strategy = data.strategy
-    rule.ab_test_weight = data.ab_test_weight
-    rule.updated_at = now_str()
+@router.post("/routing-rules")
+def create_routing_rule(data: RoutingRuleIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
+    rule = PayOpsRoutingRuleDB(
+        owner_id=user.id,
+        name=data.name.strip(),
+        priority=data.priority,
+        strategy=data.strategy,
+        status=data.status,
+        conditions=json.dumps(data.conditions or {}),
+        processor_ids=json.dumps(data.processor_ids or []),
+        created_at=now_str(),
+    )
+    db.add(rule)
     db.commit()
-    audit(db, user.username, "PAYOPS_ROUTING_RULE_UPDATE", rule.name)
-    return {"message": "Routing rule updated"}
+    db.refresh(rule)
+    audit(db, user.username, "PAYOPS_RULE_CREATE", f"{rule.name} ({rule.strategy})")
+    return {"id": rule.id, "name": rule.name, "priority": rule.priority, "strategy": rule.strategy}
+
+
+@router.post("/routing-rules/evaluate")
+def evaluate_routing(data: RoutingEvalIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
+    rules = db.query(PayOpsRoutingRuleDB).filter(
+        (PayOpsRoutingRuleDB.owner_id == user.id) | (PayOpsRoutingRuleDB.owner_id.is_(None)),
+        PayOpsRoutingRuleDB.status == "Active",
+    ).order_by(PayOpsRoutingRuleDB.priority).all()
+
+    tx_ctx = {
+        "amount": data.amount,
+        "currency": data.currency.upper(),
+        "method": data.method.lower(),
+        "region": data.region.lower(),
+        "country": data.country.upper(),
+        "bin": data.bin_prefix,
+        "risk_score": data.risk_score,
+    }
+    rule = _match_routing_rule(rules, tx_ctx)
+    if not rule:
+        return {"matched": False, "rule": None, "selected_processor": None}
+
+    proc_ids = json.loads(rule.processor_ids or "[]")
+    procs = db.query(PayOpsProcessorDB).filter(PayOpsProcessorDB.id.in_(proc_ids)).all()
+    selected = _select_processor(rule, tx_ctx, procs)
+    return {
+        "matched": True,
+        "rule": {"id": rule.id, "name": rule.name, "strategy": rule.strategy, "priority": rule.priority},
+        "selected_processor": {"id": selected.id, "name": selected.name, "region": selected.region} if selected else None,
+    }
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -969,7 +972,7 @@ def routing_performance(user: UserDB = Depends(get_current_user), db: Session = 
 
 
 # ──────────────────────────────────────────────────────────────────────
-# PAYMENT METHODS & SUBSCRIPTIONS (STRIPE, SAFARICOM M-PESA, PAYPAL, BANK)
+# PAYMENT METHODS & SUBSCRIPTIONS (STRIPE, PAYSTACK, SAFARICOM M-PESA, PAYPAL, BANK)
 # ──────────────────────────────────────────────────────────────────────
 
 @router.get("/config/stripe")
@@ -1120,7 +1123,7 @@ def remove_payment_method(pm_id: int, user: UserDB = Depends(get_current_user), 
 async def verify_mpesa(data: MpesaVerifyIn, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
     phone_254 = _normalize_kenya_phone(data.phone_number)
     ref = f"MP{int(time.time() * 1000):X}{secrets.token_hex(3).upper()}"
-    stk = await _initiate_mpesa_stk_push(phone_254, data.amount or 10, ref, "RMG M-Pesa Verify")
+    stk = await _initiate_mpesa_stk_push(phone_254, int(data.amount or 10), ref, "RMG M-Pesa Verify")
     audit(db, user.username, "PAYOPS_MPESA_VERIFY", f"+{phone_254} ({stk['mode']})")
     return {
         "status": "verified",
@@ -1157,26 +1160,146 @@ def create_setup_intent(user: UserDB = Depends(get_current_user), db: Session = 
     }
 
 
-def _activate_subscription_and_invoice(db: Session, user: UserDB, sub: PayOpsSubscriptionDB, amount_cents: int, method_label: str):
-    now_dt = datetime.utcnow()
-    sub.status = "active"
-    sub.current_period_start = now_dt.strftime("%Y-%m-%d")
-    sub.current_period_end = (now_dt + timedelta(days=30)).strftime("%Y-%m-%d")
-    if not sub.stripe_subscription_id:
-        sub.stripe_subscription_id = f"sub_{secrets.token_hex(12)}"
-    sub.updated_at = now_str()
+@router.post("/paystack/initialize")
+async def initialize_paystack_payment(
+    data: PaystackInitIn,
+    user: UserDB = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if data.amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be greater than zero")
 
-    inv_num = f"INV-{now_dt.strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
-    inv = InvoiceDB(
-        user_id=user.id,
-        invoice_number=inv_num,
-        amount=f"${amount_cents / 100:.2f}",
-        date=now_dt.strftime("%b %d, %Y"),
+    currency = (data.currency or "KES").upper()
+    ref = f"PSK_{int(time.time() * 1000):X}_{secrets.token_hex(3).upper()}"
+    subunit_amount = int(round(data.amount * 100))
+
+    if PAYSTACK_SECRET_KEY:
+        payload = {
+            "email": data.email,
+            "amount": str(subunit_amount),
+            "currency": currency,
+            "reference": ref,
+            "metadata": data.metadata,
+        }
+        if data.callback_url:
+            payload["callback_url"] = data.callback_url
+
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.post(
+                "https://api.paystack.co/transaction/initialize",
+                headers={
+                    "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+        body = resp.json() if resp.content else {}
+        if resp.status_code not in (200, 201) or not body.get("status"):
+            raise HTTPException(status_code=400, detail=body.get("message") or "Paystack initialization failed")
+
+        p_data = body.get("data") or {}
+        tx = PayOpsTransactionDB(
+            owner_id=user.id,
+            reference=ref,
+            processor_reference=p_data.get("reference") or ref,
+            amount=data.amount,
+            currency=currency,
+            method="card",
+            status="pending",
+            customer_email=data.email,
+            fees=0.0,
+            net_amount=data.amount,
+            tx_metadata=json.dumps({"provider": "paystack_kenya", "access_code": p_data.get("access_code"), **data.metadata}),
+            created_at=now_str(),
+        )
+        db.add(tx)
+        db.commit()
+        audit(db, user.username, "PAYSTACK_INIT", f"{ref} {data.amount} {currency}")
+        return {
+            "mode": "paystack_live",
+            "reference": ref,
+            "authorization_url": p_data.get("authorization_url"),
+            "access_code": p_data.get("access_code"),
+            "status": "pending",
+        }
+
+    tx = PayOpsTransactionDB(
+        owner_id=user.id,
+        reference=ref,
+        processor_reference=f"pstk_test_{secrets.token_hex(6)}",
+        amount=data.amount,
+        currency=currency,
+        method="card",
+        status="settled",
+        customer_email=data.email,
+        fees=round(data.amount * 0.029, 2),
+        net_amount=round(data.amount * 0.971, 2),
+        tx_metadata=json.dumps({"provider": "paystack_sandbox_fallback", **data.metadata}),
+        created_at=now_str(),
+        settled_at=now_str(),
     )
-    db.add(inv)
+    db.add(tx)
     db.commit()
-    audit(db, user.username, "PAYOPS_SUBSCRIPTION_ACTIVE", f"{sub.plan_id} via {method_label} ({inv_num})")
-    return inv_num
+    audit(db, user.username, "PAYSTACK_INIT_SANDBOX", f"{ref} {data.amount} {currency}")
+    return {
+        "mode": "sandbox_fallback",
+        "reference": ref,
+        "authorization_url": None,
+        "status": "settled",
+        "message": "Set PAYSTACK_SECRET_KEY in environment to hit live Paystack initialization.",
+    }
+
+
+@router.get("/paystack/verify/{reference}")
+async def verify_paystack_transaction(reference: str, user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
+    tx = db.query(PayOpsTransactionDB).filter(
+        PayOpsTransactionDB.reference == reference,
+        PayOpsTransactionDB.owner_id == user.id,
+    ).first()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+
+    if PAYSTACK_SECRET_KEY and tx.status == "pending":
+        lookup_ref = tx.processor_reference or tx.reference
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                f"https://api.paystack.co/transaction/verify/{lookup_ref}",
+                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+            )
+        body = resp.json() if resp.content else {}
+        p_status = ((body.get("data") or {}).get("status") or "").lower()
+        if p_status == "success":
+            tx.status = "settled"
+            tx.settled_at = now_str()
+            meta = json.loads(tx.tx_metadata or "{}")
+            if meta.get("plan_id"):
+                sub = PayOpsSubscriptionDB(
+                    owner_id=user.id,
+                    plan_id=meta["plan_id"],
+                    stripe_customer_id=f"cus_rmg_{user.id}",
+                    status="incomplete",
+                    amount_cents=PLAN_PRICES_CENTS.get(meta["plan_id"], 9900),
+                    currency="usd",
+                    interval="month",
+                    created_at=now_str(),
+                    updated_at=now_str(),
+                )
+                db.add(sub)
+                db.commit()
+                db.refresh(sub)
+                _activate_subscription_and_invoice(db, user, sub, sub.amount_cents, f"Paystack ({reference})")
+            db.commit()
+        elif p_status in ("failed", "abandoned", "reversed"):
+            tx.status = "failed"
+            db.commit()
+
+    return {
+        "reference": tx.reference,
+        "status": tx.status,
+        "amount": tx.amount,
+        "currency": tx.currency,
+        "settled_at": tx.settled_at,
+    }
 
 
 @router.post("/subscriptions")
@@ -1284,7 +1407,6 @@ async def create_subscription(data: SubscriptionCreateIn, request: Request, user
             "message": "Bank transfer subscription activated.",
         }
 
-    # Default: card (Stripe)
     inv_num = _activate_subscription_and_invoice(db, user, sub, amount_cents, "Card")
     return {
         "status": "active",
@@ -1427,7 +1549,7 @@ BT /F1 12 Tf 72 720 Td (RMG Technologies Invoice) Tj
 0 -24 Td (Invoice: {inv.invoice_number}) Tj
 0 -24 Td (Date: {inv.date}) Tj
 0 -24 Td (Amount: {inv.amount}) Tj
-0 -24 Td (Status: paid) Tj
+0 -24 Td (Status: {inv.status or "paid"}) Tj
 ET
 endstream
 endobj
@@ -1437,11 +1559,11 @@ endobj
 xref
 0 6
 0000000000 65535 f
-0000000009 00000 n
-0000000058 00000 n
-0000000115 00000 n
-0000000220 00000 n
-0000000300 00000 n
+0000000009 0000 n
+0000000058 0000 n
+0000000115 0000 n
+0000000220 0000 n
+0000000300 0000 n
 trailer << /Size 6 /Root 1 0 R >>
 startxref
 380
