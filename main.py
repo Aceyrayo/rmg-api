@@ -1523,6 +1523,31 @@ def me_overview(user: UserDB = Depends(get_current_user), db=Depends(get_db)):
 
 @app.get("/api/me/subscription")
 def me_subscription(user: UserDB = Depends(get_current_user), db=Depends(get_db)):
+    # Check new PayOps subscriptions first
+    try:
+        from payops_api import PayOpsSubscriptionDB
+        sub = db.query(PayOpsSubscriptionDB).filter(
+            PayOpsSubscriptionDB.owner_id == user.id,
+            PayOpsSubscriptionDB.status.in_(["active", "trialing", "past_due"])
+        ).order_by(PayOpsSubscriptionDB.id.desc()).first()
+        if sub:
+            return {
+                "plan_id": sub.plan_id,
+                "plan": sub.plan_id,
+                "status": sub.status,
+                "price": sub.amount_cents / 100,
+                "amount_cents": sub.amount_cents,
+                "currency": sub.currency,
+                "interval": sub.interval,
+                "current_period_start": sub.current_period_start,
+                "current_period_end": sub.current_period_end,
+                "cancel_at_period_end": bool(sub.cancel_at_period_end),
+                "canceled_at": sub.canceled_at
+            }
+    except:
+        pass
+
+    # Fallback to legacy RecordDB
     for r in db.query(RecordDB).filter(RecordDB.kind == "subscription").order_by(RecordDB.id.desc()).all():
         d = json.loads(r.data or "{}")
         if str(d.get("client", "")).lower() == user.email.lower():
