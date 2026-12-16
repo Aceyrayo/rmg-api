@@ -29,7 +29,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 import httpx
@@ -47,6 +47,8 @@ from sqlalchemy import (
     text as sql_text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
+from starlette.middleware.sessions import SessionMiddleware
+from authlib.integrations.starlette_client import OAuth
 
 # 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL; local SQLite only outside Render)
 raw_db_url = os.getenv("DATABASE_URL")
@@ -309,6 +311,31 @@ async def send_verification_email(email: str, code: str, name: str):
 # 5. SETUP API
 app = FastAPI()
 
+# --- SESSION MIDDLEWARE (must be before CORS) ---
+SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_urlsafe(32))
+app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
+
+# --- OAUTH CLIENTS ---
+oauth = OAuth()
+oauth.register(
+    name="google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+oauth.register(
+    name="github",
+    client_id=os.getenv("GITHUB_CLIENT_ID"),
+    client_secret=os.getenv("GITHUB_CLIENT_SECRET"),
+    access_token_url="https://github.com/login/oauth/access_token",
+    access_token_params=None,
+    authorize_url="https://github.com/login/oauth/authorize",
+    authorize_params=None,
+    api_base_url="https://api.github.com/",
+    client_kwargs={"scope": "read:user user:email"},
+)
+
 
 # --- PYDANTIC MODELS ---
 class PasswordVerify(BaseModel):
@@ -475,6 +502,157 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
             "email": user.email,
             "destination": destination
         }
+    finally:
+        db.close()
+
+
+# --- OAUTH ROUTES ---
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://rmg-site.vercel.app")
+
+
+def _oauth_redirect(token: str, role: str, destination: str):
+    """Redirect to frontend with token in URL query."""
+    return RedirectResponse(url=f"{FRONTEND_URL}/login?token={token}&role={role}&destination={destination}")
+
+
+@app.get("/auth/google/login")
+async def google_login(request: Request):
+    redirect_uri = request.url_for("google_callback")
+    return await oauth.google.authorize_redirect(request, redirect_uri)
+
+
+@app.get("/auth/google/callback", name="google_callback")
+async def google_callback(request: Request):
+    token = await oauth.google.authorize_access_token(request)
+    userinfo = token.get("userinfo")
+    if not userinfo:
+        # Fallback: fetch from userinfo endpoint
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {token['access_token']}"},
+            )
+            userinfo = resp.json()
+
+    email = userinfo.get("email")
+    first_name = userinfo.get("given_name", "")
+    last_name = userinfo.get("family_name", "")
+
+    if not email:
+        raise HTTPException(status_code=400, detail="Email not provided by Google")
+
+    db = SessionLocal()
+    try:
+        user = db.query(UserDB).filter(UserDB.email == email).first()
+        if user:
+            access_token = create_access_token(data={"sub": user.username, "role": user.role})
+            destination = "/klyntar" if user.role == "defense" else ("/dashboard" if user.role == "admin" else "/portal")
+            return _oauth_redirect(access_token, user.role, destination)
+
+        # Create new user
+        base_username = email.split("@")[0]
+        username = base_username
+        counter = 1
+        while db.query(UserDB).filter(UserDB.username == username).first():
+            username = f"{base_username}{counter}"
+            counter += 1
+
+        unusable_pw = get_password_hash(secrets.token_urlsafe(32))
+        new_user = UserDB(
+            username=username,
+            hashed_password=unusable_pw,
+            role="client",
+            first_name=first_name,
+            last_name=last_name,
+            email=email,
+            phone="",
+            company_name="",
+            job_title="",
+            is_verified=True,
+            verification_code=None,
+        )
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+
+        access_token = create_access_token(data={"sub": new_user.username, "role": new_user.role})
+        return _oauth_redirect(access_token, new_user.role, "/portal")
+    finally:
+        db.close()
+
+
+@app.get("/auth/github/login")
+async def github_login(request: Request):
+    redirect_uri = request.url_for("github_callback")
+    return await oauth.github.authorize_redirect(request, redirect_uri)
+
+
+@app.get("/auth/github/callback", name="github_callback")
+async def github_callback(request: Request):
+    token = await oauth.github.authorize_access_token(request)
+
+    # Fetch user info from GitHub
+    async with httpx.AsyncClient() as client:
+        # Get user profile
+        resp = await client.get(
+            "https://api.github.com/user",
+            headers={"Authorization": f"Bearer {token['access_token']}"},
+        )
+        userinfo = resp.json()
+
+        # Get primary email
+        email_resp = await client.get(
+            "https://api.github.com/user/emails",
+            headers={"Authorization": f"Bearer {token['access_token']}"},
+        )
+        emails = email_resp.json()
+        primary_email = next((e["email"] for e in emails if e.get("primary")), None)
+
+    email = primary_email or userinfo.get("email")
+    github_username = userinfo.get("login")
+    name = userinfo.get("name") or ""
+    first_name = name.split(" ")[0] if name else github_username
+    last_name = " ".join(name.split(" ")[1:]) if " " in name else ""
+
+    if not email:
+        raise HTTPException(status_code=400, detail="Email not provided by GitHub")
+
+    db = SessionLocal()
+    try:
+        user = db.query(UserDB).filter(UserDB.email == email).first()
+        if user:
+            access_token = create_access_token(data={"sub": user.username, "role": user.role})
+            destination = "/klyntar" if user.role == "defense" else ("/dashboard" if user.role == "admin" else "/portal")
+            return _oauth_redirect(access_token, user.role, destination)
+
+        # Create new user
+        base_username = github_username or email.split("@")[0]
+        username = base_username
+        counter = 1
+        while db.query(UserDB).filter(UserDB.username == username).first():
+            username = f"{base_username}{counter}"
+            counter += 1
+
+        unusable_pw = get_password_hash(secrets.token_urlsafe(32))
+        new_user = UserDB(
+            username=username,
+            hashed_password=unusable_pw,
+            role="client",
+            first_name=first_name,
+            last_name=last_name,
+            email=email,
+            phone="",
+            company_name="",
+            job_title="",
+            is_verified=True,
+            verification_code=None,
+        )
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+
+        access_token = create_access_token(data={"sub": new_user.username, "role": new_user.role})
+        return _oauth_redirect(access_token, new_user.role, "/portal")
     finally:
         db.close()
 
