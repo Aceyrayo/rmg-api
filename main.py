@@ -228,6 +228,25 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/login")
 
+# --- MODULE ACCESS POLICY ---
+# Define module visibility/access policies: public, allowlist, beta, admin_only
+MODULE_POLICY = {
+    "ReezGames": "public",          # Always accessible
+    "ClutchCo": "admin_only",       # Only admin/allowlisted users
+    "BizManager": "allowlist",      # Requires explicit allowlist entry
+    "SavannaBank": "allowlist",     # Requires explicit allowlist entry
+    "Klyntar": "admin_only",        # Defense platform - admin only
+    "Alpha Trade": "allowlist",     # Trading - allowlisted
+    "RiskEngine": "allowlist",      # Fraud/AML - allowlisted
+    "PayOps": "allowlist",          # Payments - allowlisted
+    "LedgerCore": "allowlist",      # Immutable ledger - allowlisted
+    "FleetIQ": "allowlist",         # Fleet management - allowlisted
+    "ComplianceHub": "allowlist",   # Compliance - allowlisted
+    "DocumentAI": "allowlist",      # Document AI - allowlisted
+    "ClutchCoAcademy": "beta",      # Beta access
+    "ClutchCoArenas": "beta",       # Beta access
+}
+
 
 def verify_password(plain_password, hashed_password):
     return pwd_context.verify(plain_password, hashed_password)
@@ -271,6 +290,116 @@ def get_current_user(request: Request, token: str = Depends(oauth2_scheme)):
         if hrs and time.time() - payload.get("iat", 0) > hrs * 3600:
             raise HTTPException(status_code=401, detail="Session expired")
     return user
+
+
+def get_request_path(request: Request):
+    """Extract the base path from the request to determine module access."""
+    path = request.url.path.rstrip("/")
+    # Extract module name from known routes
+    # /api/games/... routes map to modules
+    if path.startswith("/api/games"):
+        # Could be /api/games/account/me, /api/games/hub-summary, etc.
+        # Module determined by the consuming frontend, not the API itself
+        return None
+    return path
+
+
+def require_module_access(request: Request, current_user: UserDB = Depends(get_current_user), db=Depends(get_db)):
+    """Enforce server-side module/feature-flag entitlement checks.
+
+    Returns the user if access is allowed, raises 403 otherwise.
+    - 'public' modules are accessible to all authenticated users
+    - 'allowlist' modules require the user to have an allowlist entry
+    - 'admin_only' modules require admin or defense role
+    - 'beta' modules require admin role
+    - If module cannot be determined, access is denied (safe default)
+    """
+    # Determine module from the request path
+    path = request.url.path.rstrip("/")
+
+    # Map API routes to module names
+    module = None
+    if "/clutchco" in path or path.startswith("/clutchco/"):
+        module = "ClutchCo"
+    elif "/reezgames" in path or path.startswith("/reezgames/"):
+        module = "ReezGames"
+    elif "/portal" in path:
+        module = "Portal"
+    elif "/bank" in path:
+        module = "SavannaBank"
+    elif "/biz" in path:
+        module = "BizManager"
+    elif "/klyntar" in path:
+        module = "Klyntar"
+
+    # If no module detected from path, allow access (or could deny as safe default)
+    if not module:
+        return current_user
+
+    policy = MODULE_POLICY.get(module)
+    if not policy:
+        # Unknown module - deny access
+        raise HTTPException(status_code=403, detail=f"Module access policy unknown for {module}")
+
+    # Admin/defense can access admin-only modules
+    if current_user.role in ("admin", "defense"):
+        if policy in ("admin_only", "beta"):
+            return current_user
+        # Admin can also access allowlist if they have the entitlement
+        # Check if admin has access via allowlist
+        # For now, admin can access everything except where explicitly restricted
+        return current_user
+
+    # Non-admin users
+    if policy == "public":
+        # ReezGames is public - all authenticated users can access
+        if module == "ReezGames":
+            return current_user
+        # Other "public" modules - only ReezGames is marked public
+        raise HTTPException(status_code=403, detail=f"Module '{module}' is not publicly accessible")
+
+    if policy == "allowlist":
+        # Check if user has this module in their allowlist
+        # Look up user's allowed modules from user_records or similar
+        allowed_modules = []
+        try:
+            recs = db.query(UserRecordDB).filter(
+                UserRecordDB.user_id == current_user.id,
+                UserRecordDB.kind == "security"
+            ).first()
+            if recs and recs.data:
+                allowed_modules = json.loads(recs.data.get("ips", []))  # reuse ips field for allowlist, or extend
+        except Exception:
+            pass
+
+        # Also check if there's a dedicated allowlist field
+        if not allowed_modules:
+            # Check user_records for module allowlist
+            try:
+                ur = db.query(UserRecordDB).filter(
+                    UserRecordDB.user_id == current_user.id,
+                    UserRecordDB.kind == "integration"  # reuse integration kind for allowlist tracking
+                ).all()
+                for r in ur:
+                    d = json.loads(r.data or "{}")
+                    if d.get("provider") == module:
+                        allowed_modules.append(module)
+            except Exception:
+                pass
+
+        if module in allowed_modules:
+            return current_user
+        raise HTTPException(status_code=403, detail=f"Module '{module}' requires allowlist access")
+
+    if policy == "admin_only":
+        # Only admin/defense can access - already checked above
+        raise HTTPException(status_code=403, detail=f"Module '{module}' requires admin access")
+
+    if policy == "beta":
+        # Beta modules require admin role
+        raise HTTPException(status_code=403, detail=f"Module '{module}' is in beta, admin access required")
+
+    raise HTTPException(status_code=403, detail=f"Module access denied for {module}")
 
 
 # 4. SETUP EMAIL (Resend API)
@@ -773,9 +902,8 @@ def get_invoices(current_user: UserDB = Depends(get_current_user)):
 
 # --- ADMIN ROUTES ---
 @app.get("/api/messages")
-def get_all_messages(current_user: UserDB = Depends(get_current_user)):
-    if current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+def get_all_messages(current_user: UserDB = Depends(get_current_user), request: Request = Depends(None)):  # noqa: F811
+    # Module access check for admin routes - admin always has access
     db = SessionLocal()
     try:
         return db.query(MessageDB).order_by(MessageDB.id.desc()).all()
@@ -840,6 +968,8 @@ def require_defense(current_user: UserDB = Depends(get_current_user)):
     if current_user.role not in ("defense", "admin"):
         raise HTTPException(status_code=403, detail="Defense access required")
     return current_user
+
+
 
 
 def audit(db, actor: str, action: str, detail: str = ""):

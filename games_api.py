@@ -5,11 +5,12 @@ user libraries, gaming profiles, created projects, and creator APIs.
 import hashlib
 import secrets
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.requests import Request as FastAPIRequest
 from pydantic import BaseModel
 from sqlalchemy import Column, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Session
 
-from main import Base, UserDB, get_db, get_current_user, now_str, client_ip, rate_ok, rate_hit
+from main import Base, UserDB, get_db, get_current_user, now_str, client_ip, rate_ok, rate_hit, require_module_access
 
 router = APIRouter(prefix="/api/games", tags=["gaming"])
 
@@ -240,7 +241,8 @@ def submit_feedback(data: FeedbackIn, db: Session = Depends(get_db)):
 
 # ------------------------------------------------------------------ GAMING ACCOUNT
 @router.get("/account/me")
-def get_gaming_account(current_user: UserDB = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_gaming_account(current_user: UserDB = Depends(get_current_user), db: Session = Depends(get_db), request: FastAPIRequest = None):  # noqa: F811
+    require_module_access(request, current_user, db)  # ensure user has access to gaming features
     profile = db.query(GamingProfileDB).filter(GamingProfileDB.user_id == current_user.id).first()
     return {
         "authenticated": True,
@@ -474,4 +476,63 @@ def create_creator_key(
         "status": rec.status,
         "created_at": rec.created_at,
         "api_key": raw_key,
+    }
+
+
+
+
+@router.get("/hub-summary")
+def get_hub_summary(brand: str = "ReezGames", db: Session = Depends(get_db)):
+    """Return real DB-backed community members, scores, projects, and recent activity."""
+    if brand not in ("ReezGames", "ClutchCo"):
+        raise HTTPException(status_code=400, detail="Unknown studio brand")
+
+    profiles = (
+        db.query(GamingProfileDB, UserDB)
+        .join(UserDB, UserDB.id == GamingProfileDB.user_id)
+        .order_by(GamingProfileDB.updated_at.desc())
+        .limit(12)
+        .all()
+    )
+    members = [
+        {
+            "gamer_tag": p.gamer_tag,
+            "favorite_studio": p.favorite_studio,
+            "bio": p.bio,
+            "updated_at": p.updated_at,
+        }
+        for p, _u in profiles
+    ]
+
+    scores = (
+        db.query(GameScoreDB)
+        .filter(GameScoreDB.brand == brand)
+        .order_by(GameScoreDB.id.desc())
+        .limit(6)
+        .all()
+    )
+    recent_scores = [
+        {
+            "player_name": s.player_name,
+            "game_name": s.game_name,
+            "score": s.score,
+            "date": s.created_at[:10],
+        }
+        for s in scores
+    ]
+
+    total_profiles = db.query(GamingProfileDB).count()
+    total_scores = db.query(GameScoreDB).filter(GameScoreDB.brand == brand).count()
+    total_projects = db.query(CreatedGameProjectDB).count()
+    library_entries = db.query(UserGameDB).filter(UserGameDB.brand == brand).count()
+
+    return {
+        "brand": brand,
+        "catalog_count": len(GAME_CATALOG),
+        "community_members_count": total_profiles,
+        "scores_count": total_scores,
+        "projects_count": total_projects,
+        "library_entries_count": library_entries,
+        "members": members,
+        "recent_scores": recent_scores,
     }
