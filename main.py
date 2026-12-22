@@ -235,7 +235,6 @@ MODULE_POLICY = {
     "ClutchCo": "admin_only",       # Only admin/allowlisted users
     "BizManager": "allowlist",      # Requires explicit allowlist entry
     "SavannaBank": "allowlist",     # Requires explicit allowlist entry
-    "Klyntar": "admin_only",        # Defense platform - admin only
     "Alpha Trade": "allowlist",     # Trading - allowlisted
     "RiskEngine": "allowlist",      # Fraud/AML - allowlisted
     "PayOps": "allowlist",          # Payments - allowlisted
@@ -329,8 +328,6 @@ def require_module_access(request: Request, current_user: UserDB = Depends(get_c
         module = "SavannaBank"
     elif "/biz" in path:
         module = "BizManager"
-    elif "/klyntar" in path:
-        module = "Klyntar"
 
     # If no module detected from path, allow access (or could deny as safe default)
     if not module:
@@ -616,12 +613,7 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
         audit(db, user.username, "LOGIN", client_ip(request))
 
         # Determine redirect destination based on role
-        if user.role == "defense":
-            destination = "/klyntar"
-        elif user.role == "admin":
-            destination = "/dashboard"
-        else:
-            destination = "/portal"
+        destination = "/dashboard" if user.role == "admin" else "/portal"
 
         return {
             "access_token": access_token,
@@ -675,7 +667,7 @@ async def google_callback(request: Request):
         user = db.query(UserDB).filter(UserDB.email == email).first()
         if user:
             access_token = create_access_token(data={"sub": user.username, "role": user.role})
-            destination = "/klyntar" if user.role == "defense" else ("/dashboard" if user.role == "admin" else "/portal")
+            destination = "/dashboard" if user.role == "admin" else "/portal"
             return _oauth_redirect(access_token, user.role, destination)
 
         # Create new user
@@ -751,7 +743,7 @@ async def github_callback(request: Request):
         user = db.query(UserDB).filter(UserDB.email == email).first()
         if user:
             access_token = create_access_token(data={"sub": user.username, "role": user.role})
-            destination = "/klyntar" if user.role == "defense" else ("/dashboard" if user.role == "admin" else "/portal")
+            destination = "/dashboard" if user.role == "admin" else "/portal"
             return _oauth_redirect(access_token, user.role, destination)
 
         # Create new user
@@ -962,14 +954,6 @@ def require_admin(current_user: UserDB = Depends(get_current_user)):
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
     return current_user
-
-
-def require_defense(current_user: UserDB = Depends(get_current_user)):
-    if current_user.role not in ("defense", "admin"):
-        raise HTTPException(status_code=403, detail="Defense access required")
-    return current_user
-
-
 
 
 def audit(db, actor: str, action: str, detail: str = ""):
@@ -2239,11 +2223,6 @@ app.include_router(bank_router)
 from games_api import router as games_router
 app.include_router(games_router)
 Base.metadata.create_all(bind=engine)  # create game_scores / studio_feedback tables on boot
-
-
-# ======================= KLYNTAR (KYNTAR /IMPORT) =======================
-from kyntar_api import router as kyntar_router
-app.include_router(kyntar_router)
 
 
 # ======================= LEDGERCORE (immutable audit ledger) =======================
