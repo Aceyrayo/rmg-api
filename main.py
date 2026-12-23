@@ -42,6 +42,7 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    func,
     inspect,
     select,
     text as sql_text,
@@ -449,7 +450,16 @@ app = FastAPI()
 
 # --- SESSION MIDDLEWARE (must be before CORS) ---
 SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_urlsafe(32))
-app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
+SESSION_COOKIE_SECURE = os.getenv(
+    "SESSION_COOKIE_SECURE",
+    "true" if os.getenv("RENDER") else "false",
+).strip().lower() in {"1", "true", "yes", "on"}
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    same_site="lax",
+    https_only=SESSION_COOKIE_SECURE,
+)
 
 # --- OAUTH CLIENTS ---
 oauth = OAuth()
@@ -610,7 +620,11 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
         lkey = f"login:{form_data.username.lower()}:{client_ip(request)}"
         if not rate_ok(lkey, 8, 900):
             raise HTTPException(status_code=429, detail="Too many failed attempts. Please wait 15 minutes and try again.")
-        user = db.query(UserDB).filter(UserDB.username == form_data.username).first()
+        login_identifier = form_data.username.strip()
+        user = db.query(UserDB).filter(
+            (UserDB.username == login_identifier)
+            | (func.lower(UserDB.email) == login_identifier.lower())
+        ).first()
         if not user or not verify_password(form_data.password, user.hashed_password):
             rate_hit(lkey)
             audit(db, form_data.username, "LOGIN_FAILED", client_ip(request))
