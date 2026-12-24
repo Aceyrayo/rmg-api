@@ -2261,6 +2261,10 @@ app.include_router(risk_router)
 from treasuryos_api import router as treasuryos_router
 app.include_router(treasuryos_router)
 
+# ======================= CENTRALIZED REPORTS =======================
+from reports_api import router as reports_router
+app.include_router(reports_router)
+
 
 # ======================= CORS (must be added LAST so it is the outermost middleware) =======================
 # Allowed origins: localhost, your Vercel URL, any *.vercel.app preview, plus anything in the ALLOWED_ORIGINS env var
