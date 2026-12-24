@@ -72,11 +72,38 @@ async def initiate_pesapal(order_payload: dict) -> dict:
 async def pesapal_ipn(request: Request) -> dict:
     """Handle Pesapal IPN callback - re-query transaction status and map it."""
     client = _get_pesapal_client()
-    # Pesapal sends form data; parse order_tracking_id
-    form = await request.form()
-    order_tracking_id = form.get("orderTrackingId") or form.get("order_id") or ""
+
+    order_tracking_id = ""
+    for key in ("orderTrackingId", "OrderTrackingId", "order_tracking_id"):
+        value = request.query_params.get(key)
+        if value and value.strip():
+            order_tracking_id = value.strip()
+            break
+
+    if not order_tracking_id and request.method == "POST":
+        content_type = request.headers.get("content-type", "")
+        try:
+            if "application/json" in content_type:
+                body = await request.json()
+                if isinstance(body, dict):
+                    for key in ("orderTrackingId", "OrderTrackingId", "order_tracking_id", "order_id", "OrderTrackingID"):
+                        value = body.get(key)
+                        if value and str(value).strip():
+                            order_tracking_id = str(value).strip()
+                            break
+            elif "form" in content_type:
+                form = await request.form()
+                for key in ("orderTrackingId", "OrderTrackingId", "order_tracking_id", "order_id", "OrderTrackingID"):
+                    value = form.get(key)
+                    if value and str(value).strip():
+                        order_tracking_id = str(value).strip()
+                        break
+        except Exception:
+            pass
+
     if not order_tracking_id:
         raise HTTPException(status_code=400, detail="Missing orderTrackingId in IPN callback")
+
     status = client.get_transaction_status(order_tracking_id)
     mapped = map_pesapal_status(status.get("status_code"))
     return {
