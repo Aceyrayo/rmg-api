@@ -2222,6 +2222,10 @@ app.include_router(biz_router)
 from bank_api import router as bank_router
 app.include_router(bank_router)
 
+# ======================= SAVANNA BANK (SavannaBank product) =======================
+from savannah_bank.router import router as savannah_router
+app.include_router(savannah_router)
+
 
 # ======================= GAMING (ReezGames / ClutchCo) =======================
 # games_api.py must sit next to this file. Handles scores, leaderboards and studio feedback.
