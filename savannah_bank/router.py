@@ -1,4 +1,7 @@
-﻿from fastapi import APIRouter, HTTPException, Header, Request
+﻿import os
+import uuid
+from decimal import Decimal
+from fastapi import APIRouter, HTTPException, Header, Request
 from pydantic import BaseModel
 
 from .auth_gate import recent_audit_events, verify_gate_password
@@ -63,8 +66,127 @@ async def register_ipn(url: str, request: Request) -> dict:
 async def initiate_pesapal(order_payload: dict) -> dict:
     """Submit a payment order to Pesapal."""
     client = _get_pesapal_client()
-    result = client.submit_order(order_payload)
-    return {"status": "order_submitted", "pesapal_response": result}
+
+    # Extract fields from the incoming payload
+    account_id = order_payload.get("account_id")
+    amount = order_payload.get("amount")
+    currency = order_payload.get("currency", "KES")
+    phone = order_payload.get("phone", "")
+    email = order_payload.get("email", "")
+    description = order_payload.get("description", "SavannaBank Top-Up")
+    idempotency_key = order_payload.get("idempotency_key")
+
+    # Generate a unique merchant_reference if not provided
+    merchant_reference = order_payload.get("merchant_reference")
+    if not merchant_reference:
+        merchant_reference = f"SVB-{uuid.uuid4().hex[:12]}"
+
+    # Validate required fields
+    if not amount:
+        raise HTTPException(status_code=400, detail="Amount is required.")
+    if not currency:
+        raise HTTPException(status_code=400, detail="Currency is required.")
+
+    # Use Decimal for monetary math (never floats)
+    try:
+        amount_decimal = Decimal(str(amount))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid amount format.")
+
+    # Persist pending top-up record using RecordDB (existing table, no new schema)
+    try:
+        from main import RecordDB, SessionLocal
+        db = SessionLocal()
+        try:
+            import json
+            db.add(RecordDB(
+                kind="pesapal_pending_topup",
+                data=json.dumps({
+                    "merchant_reference": merchant_reference,
+                    "account_id": account_id,
+                    "amount": str(amount_decimal),
+                    "currency": currency,
+                    "status": "pending",
+                    "phone": phone,
+                    "email": email,
+                }),
+                created_at=__import__("datetime").datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+            ))
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        pass  # Non-fatal; top-up still proceeds
+
+    # Build callback_url from environment or request host
+    callback_url = order_payload.get("callback_url") or os.getenv("PESAPAL_CALLBACK_URL", "")
+    if not callback_url:
+        # Fallback: build from FRONTEND_URL
+        frontend_url = os.getenv("FRONTEND_URL", "https://rmg-site.vercel.app")
+        callback_url = f"{frontend_url}/bank/accounts"
+
+    # Get IPN ID from environment
+    ipn_id = os.getenv("PESAPAL_IPN_ID", "").strip()
+
+    # Build the Pesapal SubmitOrderRequest payload
+    pesapal_payload = {
+        "id": merchant_reference,
+        "currency": currency,
+        "amount": float(amount_decimal),  # Pesapal expects a number
+        "description": description,
+        "callback_url": callback_url,
+        "notification_id": ipn_id,
+        "billing_address": {
+            "phone_number": phone,
+            "email_address": email,
+            "country_code": "KE",
+            "first_name": "",
+            "middle_name": "",
+            "last_name": "",
+            "line_1": "",
+            "line_2": "",
+            "city": "",
+            "state": "",
+            "postal_code": "",
+            "zip_code": "",
+        },
+    }
+
+    # Add merchant_reference to the payload if Pesapal supports it
+    pesapal_payload["merchant_reference"] = merchant_reference
+
+    try:
+        result = client.submit_order(pesapal_payload)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=f"Pesapal API error: {str(e)}")
+
+    # Check for error or missing redirect_url/order_tracking_id
+    if not result or isinstance(result, dict) and result.get("error"):
+        error_msg = result.get("message") or result.get("error") or "Pesapal returned an error"
+        raise HTTPException(status_code=502, detail=f"Pesapal error: {error_msg}")
+
+    redirect_url = result.get("redirect_url") or result.get("redirectUrl") or ""
+    order_tracking_id = result.get("order_tracking_id") or result.get("orderTrackingId") or result.get("orderTrackingID") or ""
+
+    if not redirect_url:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Pesapal did not return a redirect URL. Response keys: {', '.join(result.keys()) if isinstance(result, dict) else 'unknown'}"
+        )
+
+    if not order_tracking_id:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Pesapal did not return an order tracking ID. Response keys: {', '.join(result.keys()) if isinstance(result, dict) else 'unknown'}"
+        )
+
+    return {
+        "status": "ok",
+        "order_tracking_id": order_tracking_id,
+        "merchant_reference": merchant_reference,
+        "redirect_url": redirect_url,
+        "pesapal_raw": result,
+    }
 
 
 @router.get("/pesapal/ipn")
