@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Session
 
-from main import Base, UserDB, audit, client_ip, engine, get_current_user, get_db, now_str, require_admin, rate_hit, rate_ok
+from main import Base, UserDB, audit, client_ip, get_current_user, get_db, now_str, require_admin, rate_hit, rate_ok
 
 router = APIRouter(prefix="/api/risk", tags=["RiskEngine"])
 
@@ -134,9 +134,6 @@ class RiskConsortiumDB(Base):
     signals_received = Column(Integer, default=0)
     signals_contributed = Column(Integer, default=0)
     created_at = Column(String)
-
-
-Base.metadata.create_all(bind=engine)
 
 
 # ──────────────────────────────────────────────────────────────────────

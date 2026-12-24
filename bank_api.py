@@ -27,7 +27,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import BigInteger, Boolean, Column, Float, Integer, String, Text
 
-from main import (AuditDB, Base, UserDB, audit, client_ip, engine, get_current_user, get_db, get_password_hash, now_str, rate_hit, rate_ok,
+from main import (AuditDB, Base, UserDB, audit, client_ip, get_current_user, get_db, get_password_hash, now_str, rate_hit, rate_ok,
                   require_admin, send_email, verify_password)
 
 router = APIRouter(prefix="/api/bank", tags=["savannabank"])
@@ -176,8 +176,6 @@ class BankBudget(Base):
     user_id = Column(Integer, index=True)
     category = Column(String)
     limit = Column(BigInteger)  # home-currency minor units
-
-Base.metadata.create_all(bind=engine)
 
 # ------------------------------------------------------------------ money helpers
 def bad(msg: str, code: int = 400):

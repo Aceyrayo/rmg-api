@@ -43,30 +43,27 @@ from sqlalchemy import (
     Text,
     create_engine,
     func,
-    inspect,
     select,
     text as sql_text,
 )
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import declarative_base, sessionmaker
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 
-# 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL; local SQLite only outside Render)
+# 1. SETUP DATABASE (Supabase PostgreSQL via DATABASE_URL)
 raw_db_url = os.getenv("DATABASE_URL")
-if raw_db_url is None:
-    if os.getenv("RENDER"):
-        raise RuntimeError("DATABASE_URL is missing in Render Environment")
-    DATABASE_URL = "sqlite:///./rmg_database.db"
-else:
-    DATABASE_URL = raw_db_url.strip()
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is blank in Render Environment")
+if not raw_db_url or not raw_db_url.strip():
+    raise RuntimeError("DATABASE_URL is required; configure the Supabase PostgreSQL connection.")
+DATABASE_URL = raw_db_url.strip()
 
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+if not DATABASE_URL.startswith(("postgresql://", "postgresql+psycopg://")):
+    raise RuntimeError("DATABASE_URL must point to the configured Supabase PostgreSQL database.")
+
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
@@ -213,23 +210,6 @@ class AuditDB(Base):
     detail = Column(String)
     created_at = Column(String)
 
-
-Base.metadata.create_all(bind=engine)
-
-
-def ensure_invoice_status_column():
-    try:
-        insp = inspect(engine)
-        if insp.has_table("invoices"):
-            cols = {c["name"] for c in insp.get_columns("invoices")}
-            if "status" not in cols:
-                with engine.begin() as conn:
-                    conn.execute(sql_text("ALTER TABLE invoices ADD COLUMN status VARCHAR DEFAULT 'paid'"))
-    except Exception as exc:
-        print(f"[db] invoice status column check skipped: {exc}")
-
-
-ensure_invoice_status_column()
 
 # 3. SETUP SECURITY
 SECRET_KEY = os.getenv("SECRET_KEY", "super-secret-rmg-key-change-this-later")  # set SECRET_KEY in Render env
@@ -1151,8 +1131,6 @@ class RecordDB(Base):
     created_at = Column(String)
 
 
-Base.metadata.create_all(bind=engine)
-
 KINDS = {"trading_engine", "defense_protocol", "enterprise_node", "update", "rollback", "subscription",
          "transaction", "payout", "announcement", "firewall", "webhook", "webhook_log", "key", "revocation", "waitlist"}
 NO_GENERIC_CREATE = {"key", "revocation", "webhook_log"}
@@ -1181,7 +1159,13 @@ def rec_out(r):
 def refresh_security(db):
     BLOCKED_IPS.clear()
     REVOKED.clear()
-    for r in db.query(RecordDB).filter(RecordDB.kind.in_(["firewall", "revocation"])).all():
+    try:
+        records = db.query(RecordDB).filter(RecordDB.kind.in_(["firewall", "revocation"])).all()
+    except DBAPIError as exc:
+        db.rollback()
+        print(f"[db] firewall/revocation records unavailable: {exc.__class__.__name__}")
+        return
+    for r in records:
         d = json.loads(r.data or "{}")
         if r.kind == "firewall" and d.get("action") == "Block" and d.get("status", "Active") == "Active" and d.get("ip"):
             BLOCKED_IPS.add(d["ip"].strip())
@@ -1190,8 +1174,10 @@ def refresh_security(db):
 
 
 _boot = SessionLocal()
-refresh_security(_boot)
-_boot.close()
+try:
+    refresh_security(_boot)
+finally:
+    _boot.close()
 
 
 @app.middleware("http")
@@ -1456,16 +1442,19 @@ class UserRecordDB(Base):
     created_at = Column(String)
 
 
-Base.metadata.create_all(bind=engine)
-
 UKINDS = {"bot", "key", "webhook", "webhook_log", "team", "integration", "crm", "workflow", "vault"}
 LIMITS = {"bot": 20, "key": 10, "webhook": 10, "team": 25, "integration": 8, "crm": 500, "workflow": 20, "vault": 15}
 PROTECTED = {"hash", "blob", "secret", "prefix", "storage_path"}
 SEC: dict = {}
 _b = SessionLocal()
-for _r in _b.query(UserRecordDB).filter(UserRecordDB.kind == "security").all():
-    SEC[_r.user_id] = json.loads(_r.data or "{}")
-_b.close()
+try:
+    for _r in _b.query(UserRecordDB).filter(UserRecordDB.kind == "security").all():
+        SEC[_r.user_id] = json.loads(_r.data or "{}")
+except DBAPIError as exc:
+    _b.rollback()
+    print(f"[db] stored security policies unavailable: {exc.__class__.__name__}")
+finally:
+    _b.close()
 
 
 def urec_out(r):
@@ -2238,7 +2227,6 @@ app.include_router(bank_router)
 # games_api.py must sit next to this file. Handles scores, leaderboards and studio feedback.
 from games_api import router as games_router
 app.include_router(games_router)
-Base.metadata.create_all(bind=engine)  # create game_scores / studio_feedback tables on boot
 
 
 # ======================= LEDGERCORE (immutable audit ledger) =======================
@@ -2249,7 +2237,6 @@ app.include_router(ledgercore_router)
 # ======================= PAYOPS (payment orchestration) =======================
 from payops_api import router as payops_router
 app.include_router(payops_router)
-Base.metadata.create_all(bind=engine)  # create payops_* tables on boot
 
 
 # ======================= RISKENGINE (fraud/AML/credit risk) =======================
@@ -2272,4 +2259,5 @@ app.include_router(reports_router)
 ALLOWED = ["http://localhost:4321", "http://127.0.0.1:4321", "https://rmg-site.vercel.app"] + \
           [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED, allow_origin_regex=r"https://.*\.vercel\.app",
-                   allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+                   allow_credentials=False, allow_methods=["*"], allow_headers=["*"],
+                   expose_headers=["X-Report-Data-Quality"])

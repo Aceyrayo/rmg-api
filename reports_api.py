@@ -5,7 +5,8 @@ import json
 import os
 import re
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from statistics import mean, median
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 from xml.sax.saxutils import escape
@@ -22,6 +23,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from bank_api import (
@@ -56,13 +58,20 @@ router = APIRouter(prefix="/api/reports", tags=["reports"])
 _optional_bearer = OAuth2PasswordBearer(tokenUrl="/api/login", auto_error=False)
 _GROUPS = {"day", "week", "month", "quarter"}
 _MODULES = {"bizmanager", "savannah", "games", "klyntar"}
-_DEFAULT_FORMATS = {"bizmanager": "csv", "savannah": "pdf", "games": "csv", "klyntar": "pdf"}
+_DEFAULT_FORMATS = {"bizmanager": "xlsx", "savannah": "xlsx", "games": "csv", "klyntar": "json"}
 
 
 def _report_user(
     request: Request, token: Optional[str] = Depends(_optional_bearer)
 ) -> Optional[UserDB]:
-    return get_current_user(request, token) if token else None
+    if not token:
+        return None
+    try:
+        return get_current_user(request, token)
+    except DBAPIError as error:
+        if _is_missing_schema_error(error):
+            raise HTTPException(status_code=503, detail="Authentication schema is unavailable; report access cannot be verified.")
+        raise
 
 
 def _require_user(user: Optional[UserDB]) -> UserDB:
@@ -89,11 +98,11 @@ def _parse_date(value: str, label: str) -> date:
         raise HTTPException(status_code=400, detail=f"{label.capitalize()} must use YYYY-MM-DD")
 
 
-def _group_key(value: str, group_by: str) -> str:
-    try:
-        dt = date.fromisoformat((value or "")[:10])
-    except ValueError:
+def _group_key(value: Any, group_by: str) -> str:
+    normalized = _normalized_date(value)
+    if normalized is None:
         return "unknown"
+    dt = date.fromisoformat(normalized)
     if group_by == "day":
         return dt.isoformat()
     if group_by == "week":
@@ -125,13 +134,248 @@ def _number(value: Any) -> float:
         return 0.0
 
 
+def _normalized_date(value: Any) -> Optional[str]:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        return value.isoformat()
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                return date.fromisoformat(text[:10]).isoformat()
+            except ValueError:
+                return None
+    else:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.date().isoformat()
+
+
+def _normalized_timestamp(value: Any) -> Optional[str]:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        return datetime.combine(value, datetime.min.time(), timezone.utc).isoformat()
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            normalized = _normalized_date(text)
+            return f"{normalized}T00:00:00+00:00" if normalized else None
+    else:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.replace(tzinfo=timezone.utc).isoformat()
+
+
+def _dedupe_rows(rows: List[Any], key_for: Any) -> tuple:
+    unique, duplicates, seen = [], [], set()
+    for row in rows:
+        key = key_for(row)
+        if key is None or key == "":
+            key = ("row", getattr(row, "id", id(row)))
+        if key in seen:
+            duplicates.append(row)
+        else:
+            seen.add(key)
+            unique.append(row)
+    return unique, duplicates
+
+
+def _field_value(row: Any, field: str) -> Any:
+    return row.get(field) if isinstance(row, dict) else getattr(row, field, None)
+
+
+def _outlier_count(values: List[Any]) -> int:
+    numbers = [_number(value) for value in values if value is not None]
+    if len(numbers) < 4:
+        return 0
+    center = median(numbers)
+    deviations = [abs(value - center) for value in numbers]
+    spread = median(deviations)
+    return sum(1 for value in numbers if spread and abs(value - center) > 6 * spread)
+
+
+def _eda_summary(values: List[Any], series: Optional[List[dict]] = None, series_key: str = "") -> dict:
+    numbers = [_number(value) for value in values if value is not None]
+    output = {
+        "count": len(numbers),
+        "total": _money(sum(numbers)),
+        "mean": _money(mean(numbers)) if numbers else 0,
+        "median": _money(median(numbers)) if numbers else 0,
+        "min": _money(min(numbers)) if numbers else 0,
+        "max": _money(max(numbers)) if numbers else 0,
+    }
+    if series and series_key and len(series) >= 2:
+        previous, current = _number(series[-2].get(series_key)), _number(series[-1].get(series_key))
+        output["period_delta"] = _money(current - previous)
+        output["period_delta_pct"] = _money((current - previous) / abs(previous) * 100) if previous else None
+    else:
+        output["period_delta"] = 0
+        output["period_delta_pct"] = None
+    return output
+
+
+def _data_quality(
+    raw_sources: Dict[str, List[Any]],
+    clean_sources: Dict[str, List[Any]],
+    required_fields: Dict[str, tuple],
+    date_values: List[Any],
+    start: str,
+    end: str,
+    group_by: str,
+    warnings: Optional[List[str]] = None,
+    duplicate_rows: int = 0,
+    outlier_counts: Optional[Dict[str, int]] = None,
+) -> dict:
+    raw_counts = {name: len(rows) for name, rows in raw_sources.items()}
+    clean_counts = {name: len(rows) for name, rows in clean_sources.items()}
+    missing = {}
+    for source, fields in required_fields.items():
+        for field in fields:
+            missing[f"{source}.{field}"] = sum(
+                1 for row in raw_sources.get(source, [])
+                if _field_value(row, field) is None or _field_value(row, field) == ""
+            )
+    observed = {
+        _group_key(normalized, group_by)
+        for value in date_values
+        if (normalized := _normalized_date(value))
+    }
+    expected = _period_keys(start, end, group_by)
+    coverage_gaps = [period for period in expected if period not in observed]
+    synced_values = [
+        timestamp
+        for rows in raw_sources.values()
+        for row in rows
+        if (timestamp := _normalized_timestamp(
+            _field_value(row, "created_at") or _field_value(row, "date") or _field_value(row, "updated_at")
+        ))
+    ]
+    quality_warnings = list(warnings or [])
+    if duplicate_rows:
+        quality_warnings.append(f"{duplicate_rows} duplicate keyed record(s) were excluded from aggregates.")
+    if any(missing.values()):
+        quality_warnings.append("Some source rows have missing expected fields.")
+    if coverage_gaps:
+        quality_warnings.append(f"No source activity was found in {len(coverage_gaps)} selected period(s).")
+    return {
+        "raw_rows": sum(raw_counts.values()),
+        "cleaned_rows": sum(clean_counts.values()),
+        "raw_rows_by_source": raw_counts,
+        "cleaned_rows_by_source": clean_counts,
+        "missing_field_counts": missing,
+        "date_coverage_gaps": coverage_gaps,
+        "last_synced_at": max(synced_values) if synced_values else None,
+        "duplicate_rows": duplicate_rows,
+        "outlier_counts": outlier_counts or {},
+        "warnings": quality_warnings,
+    }
+
+
+def _is_missing_schema_error(error: DBAPIError) -> bool:
+    original = error.orig
+    code = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+    if code in ("42P01", "42703"):
+        return True
+    message = str(original).casefold()
+    return any(
+        marker in message
+        for marker in ("undefined table", "undefined column", "no such table", "no such column", "does not exist")
+    )
+
+
+def _empty_report_payload(module: str, start: str, end: str, group_by: str, warning: str, kind: str = "") -> dict:
+    quality = {
+        "raw_rows": 0,
+        "cleaned_rows": 0,
+        "raw_rows_by_source": {},
+        "cleaned_rows_by_source": {},
+        "missing_field_counts": {},
+        "date_coverage_gaps": _period_keys(start, end, group_by),
+        "last_synced_at": None,
+        "duplicate_rows": 0,
+        "outlier_counts": {},
+        "warnings": [warning],
+    }
+    base = {"module": module, "from": start, "to": end, "group_by": group_by, "data_quality": quality}
+    if module == "bizmanager" and kind:
+        return {
+            **base, "title": REPORT_TITLES.get(kind, "Report"), "generated": "",
+            "business": {"name": "BizManager", "currency": "USD", "address": "", "phone": "", "email": ""},
+            "summary": [], "breakdowns": [], "columns": [], "rows": [], "totals": {},
+            "eda": {},
+        }
+    if module == "bizmanager":
+        return {
+            **base,
+            "workspace": {"id": None, "name": "Unavailable", "currency": "USD"},
+            "totals": {
+                "gross_sales": 0, "net_sales": 0, "cogs": 0, "gross_profit": 0,
+                "operating_expenses": 0, "net_profit": 0, "tax_collected": 0,
+                "tax_liability": 0, "tax_liability_basis": "Source schema unavailable.", "sales_count": 0,
+            },
+            "customer_metrics": {"total": 0, "new_in_period": 0, "active_in_period": 0, "repeat_in_period": 0, "sales_to_walk_in": 0},
+            "top_customers": [], "payments_by_method": [],
+            "receivables": {"total": 0, "buckets": [], "rows": []},
+            "inventory": {"rows": [], "cost_value": 0, "retail_value": 0, "low_count": 0},
+            "waitlist": {"count": None, "available": False, "reason": warning},
+            "products": [], "top_products": [], "expense_categories": [], "inventory_aging": [], "series": [],
+            "eda": {"sales": _eda_summary([]), "expenses": _eda_summary([])},
+        }
+    if module == "savannah":
+        return {
+            **base,
+            "balances": [],
+            "ledger_reconciliation": {"ok": True, "mismatched_accounts": [], "basis": "No account rows were available to compare."},
+            "inflows": {"total_by_currency": {}, "deposits_by_currency": {}, "paypal_by_currency": {}, "by_channel": []},
+            "outflows": {"total_by_currency": {}, "transfers_by_currency": {}, "withdrawals_by_currency": {}, "by_type": []},
+            "loans": {"counts_by_status": {}, "active": 0, "repaid": 0, "overdue": 0, "outstanding_by_currency": {}, "aging": [], "cohorts": []},
+            "cashflow": [], "transactions": [],
+            "market_snapshot": {"available": False, "reason": warning},
+            "eda": {"transactions": _eda_summary([])},
+        }
+    return {
+        **base, "brands": [], "titles": [], "top_titles": [], "bottom_titles": [],
+        "monthly_cohorts": [], "data_limitations": [warning],
+        "eda": {"scores": _eda_summary([])},
+    }
+
+
+def _safe_database_report(
+    db: Session, module: str, start: str, end: str, group_by: str, builder: Any, kind: str = ""
+) -> dict:
+    try:
+        return builder()
+    except DBAPIError as error:
+        if not _is_missing_schema_error(error):
+            raise
+        db.rollback()
+        return _empty_report_payload(
+            module, start, end, group_by,
+            "A required report table or column is missing from the connected database.",
+            kind,
+        )
+
+
 def _money(value: Any) -> float:
     return round(_number(value), 2)
 
 
 def _day_age(value: Optional[str], end: str) -> Optional[int]:
     try:
-        return max((date.fromisoformat(end) - date.fromisoformat((value or "")[:10])).days, 0)
+        normalized = _normalized_date(value)
+        return max((date.fromisoformat(end) - date.fromisoformat(normalized)).days, 0) if normalized else None
     except ValueError:
         return None
 
@@ -172,7 +416,7 @@ def _bizmanager_report(
     customer_id: int = 0,
 ) -> dict:
     workspace, _ = biz_access(db, workspace_id, user, "finance")
-    sales = (
+    sales_raw = (
         db.query(BizSale)
         .filter(
             BizSale.ws_id == workspace_id,
@@ -182,6 +426,9 @@ def _bizmanager_report(
         )
         .order_by(BizSale.date, BizSale.id)
         .all()
+    )
+    sales, duplicate_sales = _dedupe_rows(
+        sales_raw, lambda sale: (sale.kind, sale.number) if sale.number else sale.id
     )
     expenses_query = db.query(BizExpense).filter(
         BizExpense.ws_id == workspace_id,
@@ -271,7 +518,7 @@ def _bizmanager_report(
         expenses_by_category[expense.category or "General"] += _number(expense.amount)
     keys = _period_keys(start, end, group_by)
     series = {
-        key: {"period": key, "gross_sales": 0.0, "net_sales": 0.0, "cogs": 0.0, "tax": 0.0, "expenses": 0.0}
+        key: {"period": key, "gross_sales": 0.0, "net_sales": 0.0, "cogs": 0.0, "tax": 0.0, "expenses": 0.0, "sales_count": 0}
         for key in keys
     }
     for sale in sales:
@@ -280,6 +527,7 @@ def _bizmanager_report(
             series[key]["gross_sales"] += _number(sale.total)
             series[key]["net_sales"] += _number(sale.total) - _number(sale.tax)
             series[key]["tax"] += _number(sale.tax)
+            series[key]["sales_count"] += 1
     for item in line_items:
         sale, item_cogs = item[0], item[5]
         key = _group_key(sale.date, group_by)
@@ -293,14 +541,20 @@ def _bizmanager_report(
     for row in series.values():
         row["gross_profit"] = _money(row["net_sales"] - row["cogs"])
         row["net_profit"] = _money(row["gross_profit"] - row["expenses"])
-        series_rows.append({key: _money(value) if key != "period" else value for key, value in row.items()})
+        series_rows.append({
+            key: _money(value) if key not in ("period", "sales_count") else value
+            for key, value in row.items()
+        })
 
     customers = db.query(BizCustomer).filter(BizCustomer.ws_id == workspace_id).all()
     sales_per_customer = Counter(sale.customer_id for sale in sales if sale.customer_id)
     customer_ids = {sale.customer_id for sale in sales if sale.customer_id}
     customer_metrics = {
         "total": len(customers),
-        "new_in_period": sum(1 for customer in customers if start <= (customer.created_at or "")[:10] <= end),
+        "new_in_period": sum(
+            1 for customer in customers
+            if (customer_date := _normalized_date(customer.created_at)) and start <= customer_date <= end
+        ),
         "active_in_period": len(customer_ids),
         "repeat_in_period": sum(1 for count in sales_per_customer.values() if count > 1),
         "sales_to_walk_in": sum(1 for sale in sales if not sale.customer_id),
@@ -309,11 +563,12 @@ def _bizmanager_report(
     for sale in sales:
         top_customers[sale.customer_name or "Walk-in"] += _number(sale.total) - _number(sale.tax)
     sale_ids = {sale.id for sale in sales}
-    payments = db.query(BizPayment).filter(
+    payments_raw = db.query(BizPayment).filter(
         BizPayment.ws_id == workspace_id,
         BizPayment.date >= start,
         BizPayment.date <= end,
     ).all()
+    payments, duplicate_payments = _dedupe_rows(payments_raw, lambda payment: payment.id)
     payments_by_method: Dict[str, float] = defaultdict(float)
     for payment in payments:
         if payment.sale_id in sale_ids:
@@ -370,7 +625,18 @@ def _bizmanager_report(
         {key: _money(value) if key in ("units", "stock_value") else value for key, value in row.items()}
         for row in aging.values()
     ]
-    return {
+    expense_rows = []
+    cumulative_expense_share = 0.0
+    for key, amount in sorted(expenses_by_category.items(), key=lambda item: -item[1]):
+        share = amount / expense_total * 100 if expense_total else 0
+        cumulative_expense_share += share
+        expense_rows.append({
+            "category": key,
+            "amount": _money(amount),
+            "share_pct": _money(share),
+            "cumulative_share_pct": _money(cumulative_expense_share),
+        })
+    payload = {
         "module": "bizmanager",
         "from": start,
         "to": end,
@@ -415,13 +681,39 @@ def _bizmanager_report(
         },
         "products": sorted(product_rows, key=lambda row: row["sales"], reverse=True),
         "top_products": [row for row in sorted(product_rows, key=lambda row: row["sales"], reverse=True) if row["sales"] > 0][:10],
-        "expense_categories": [
-            {"category": key, "amount": _money(amount)}
-            for key, amount in sorted(expenses_by_category.items(), key=lambda item: -item[1])
-        ],
+        "expense_categories": expense_rows,
         "inventory_aging": aging_rows,
         "series": series_rows,
     }
+    payload["eda"] = {
+        "sales": _eda_summary(
+            [_number(sale.total) - _number(sale.tax) for sale in sales], series_rows, "net_sales"
+        ),
+        "expenses": _eda_summary([expense.amount for expense in expenses], series_rows, "expenses"),
+        "top_five_expense_share_pct": _money(
+            sum(row["amount"] for row in expense_rows[:5]) / expense_total * 100
+        ) if expense_total else 0,
+        "outlier_counts": {
+            "sales_total": _outlier_count([sale.total for sale in sales]),
+            "expense_amount": _outlier_count([expense.amount for expense in expenses]),
+        },
+    }
+    payload["data_quality"] = _data_quality(
+        {"sales": sales_raw, "expenses": expenses, "products": products, "customers": customers, "payments": payments_raw},
+        {"sales": sales, "expenses": expenses, "products": products, "customers": customers, "payments": payments},
+        {
+            "sales": ("date", "total", "items"),
+            "expenses": ("date", "amount", "category"),
+            "products": ("name", "cost", "stock"),
+            "customers": ("name", "created_at"),
+            "payments": ("date", "amount", "method"),
+        },
+        [sale.date for sale in sales] + [expense.date for expense in expenses] + [payment.date for payment in payments],
+        start, end, group_by,
+        duplicate_rows=len(duplicate_sales) + len(duplicate_payments),
+        outlier_counts=payload["eda"]["outlier_counts"],
+    )
+    return payload
 
 
 def _biz_detail_report(
@@ -430,30 +722,41 @@ def _biz_detail_report(
     workspace, _ = biz_access(db, workspace_id, user, "finance")
     if kind not in REPORT_TITLES:
         raise HTTPException(status_code=400, detail="Unknown BizManager report type")
-    sales = (
+    sales_raw = (
         db.query(BizSale)
         .filter(BizSale.ws_id == workspace_id, BizSale.date >= start, BizSale.date <= end)
         .order_by(BizSale.date, BizSale.id)
         .all()
     )
-    expenses = (
+    sales, duplicate_sales = _dedupe_rows(
+        sales_raw, lambda sale: (sale.kind, sale.number) if sale.number else sale.id
+    )
+    expenses_raw = (
         db.query(BizExpense)
         .filter(BizExpense.ws_id == workspace_id, BizExpense.date >= start, BizExpense.date <= end)
         .order_by(BizExpense.date, BizExpense.id)
         .all()
     )
-    payments = (
+    expenses, _ = _dedupe_rows(expenses_raw, lambda expense: expense.id)
+    payments_raw = (
         db.query(BizPayment)
         .filter(BizPayment.ws_id == workspace_id, BizPayment.date >= start, BizPayment.date <= end)
         .order_by(BizPayment.date, BizPayment.id)
         .all()
     )
+    payments, duplicate_payments = _dedupe_rows(payments_raw, lambda payment: payment.id)
     moves = []
     if kind == "stock":
-        moves = [
-            move for move in db.query(BizStock).filter(BizStock.ws_id == workspace_id).order_by(BizStock.id).all()
-            if start <= (move.created_at or "")[:10] <= end
-        ]
+        moves_raw = db.query(BizStock).filter(BizStock.ws_id == workspace_id).order_by(BizStock.id).all()
+        moves, _ = _dedupe_rows(
+            [
+                move for move in moves_raw
+                if (move_date := _normalized_date(move.created_at)) and start <= move_date <= end
+            ],
+            lambda move: move.id,
+        )
+    else:
+        moves_raw = []
     sale_ids = {payment.sale_id for payment in payments}
     sale_map = {
         sale.id: sale for sale in db.query(BizSale).filter(
@@ -465,10 +768,9 @@ def _biz_detail_report(
         row.id: (f"{row.first_name or ''} {row.last_name or ''}".strip() or row.username)
         for row in db.query(UserDB).filter(UserDB.id.in_([item for item in user_ids if item])).all()
     } if user_ids else {}
-    products = {
-        product.id: product
-        for product in db.query(BizProduct).filter(BizProduct.ws_id == workspace_id).all()
-    }
+    products_raw = db.query(BizProduct).filter(BizProduct.ws_id == workspace_id).all()
+    products, _ = _dedupe_rows(products_raw, lambda product: product.id)
+    products = {product.id: product for product in products}
     output = build_detail(kind, sales, expenses, payments, sale_map, users, products, moves, start, end, hide_empty)
     output.update({
         "type": kind,
@@ -484,6 +786,25 @@ def _biz_detail_report(
             "email": workspace.email,
         },
     })
+    output["eda"] = {
+        "sales": _eda_summary([_number(sale.total) for sale in sales]),
+        "expenses": _eda_summary([expense.amount for expense in expenses]),
+        "payments": _eda_summary([payment.amount for payment in payments]),
+    }
+    output["data_quality"] = _data_quality(
+        {"sales": sales_raw, "expenses": expenses_raw, "payments": payments_raw, "stock_movements": moves_raw, "products": list(products.values())},
+        {"sales": sales, "expenses": expenses, "payments": payments, "stock_movements": moves, "products": list(products.values())},
+        {
+            "sales": ("date", "total", "items"),
+            "expenses": ("date", "amount", "category"),
+            "payments": ("date", "amount", "method"),
+            "stock_movements": ("created_at", "delta", "reason"),
+            "products": ("name", "cost", "stock"),
+        },
+        [sale.date for sale in sales] + [expense.date for expense in expenses] + [payment.date for payment in payments] + [move.created_at for move in moves],
+        start, end, "day",
+        duplicate_rows=len(duplicate_sales) + len(duplicate_payments),
+    )
     return output
 
 
@@ -522,6 +843,7 @@ def _savannah_report(
         if account_ids
         else []
     )
+    lifetime_txs, _ = _dedupe_rows(lifetime_txs, lambda tx: tx.ref or tx.id)
     amounts_by_account: Dict[int, int] = defaultdict(int)
     for tx in lifetime_txs:
         amounts_by_account[tx.account_id] += int(tx.amount or 0)
@@ -533,19 +855,20 @@ def _savannah_report(
     balances: Dict[str, int] = defaultdict(int)
     for account in accounts:
         balances[account.currency] += int(account.balance or 0)
-    txs = (
+    txs_raw = (
         tx_query.filter(BankTx.account_id.in_(account_ids), BankTx.created_at >= start, BankTx.created_at <= end + " 23:59:59")
         .order_by(BankTx.created_at, BankTx.id)
         .all()
         if account_ids
         else []
     )
-    txs = [
+    txs_filtered = [
         tx
-        for tx in txs
+        for tx in txs_raw
         if (not currency or tx.currency.upper() == currency.upper())
         and (not tx_type or tx.tx_type.casefold() == tx_type.casefold())
     ]
+    txs, duplicate_txs = _dedupe_rows(txs_filtered, lambda tx: tx.ref or tx.id)
     flows_by_currency: Dict[tuple, dict] = {}
     inflows_by_channel: Dict[tuple, float] = defaultdict(float)
     outflows_by_type: Dict[tuple, float] = defaultdict(float)
@@ -588,7 +911,8 @@ def _savannah_report(
             for key in _period_keys(start, end, group_by)
         ]
 
-    loan_rows = loans_query.order_by(BankLoan.created_at, BankLoan.id).all()
+    loan_rows_raw = loans_query.order_by(BankLoan.created_at, BankLoan.id).all()
+    loan_rows, duplicate_loans = _dedupe_rows(loan_rows_raw, lambda loan: loan.id)
     if currency:
         loan_rows = [loan for loan in loan_rows if loan.currency.upper() == currency.upper()]
     loans_by_status = Counter(loan.status for loan in loan_rows)
@@ -597,11 +921,12 @@ def _savannah_report(
         if loan.status in ("Active", "Overdue"):
             outstanding_by_currency[loan.currency] += float(from_minor(int(loan.outstanding or 0), loan.currency))
     loan_ids = [loan.id for loan in loan_rows]
-    installments = (
+    installments_raw = (
         db.query(BankInstallment).filter(BankInstallment.loan_id.in_(loan_ids)).all()
         if loan_ids
         else []
     )
+    installments, duplicate_installments = _dedupe_rows(installments_raw, lambda item: item.id)
     loans_by_id = {loan.id: loan for loan in loan_rows}
     aging: Dict[str, dict] = {
         label: {"bucket": label, "installments": 0, "amount_by_currency": defaultdict(float)}
@@ -636,9 +961,9 @@ def _savannah_report(
     cohorts = Counter(
         _group_key(loan.start_date or loan.created_at, group_by)
         for loan in loan_rows
-        if start <= ((loan.start_date or loan.created_at or "")[:10]) <= end
+        if (normalized := _normalized_date(loan.start_date or loan.created_at)) and start <= normalized <= end
     )
-    return {
+    payload = {
         "module": "savannah",
         "from": start,
         "to": end,
@@ -708,6 +1033,34 @@ def _savannah_report(
             "reason": "Market snapshots are not part of the persisted banking report source.",
         },
     }
+    amounts_by_currency = defaultdict(list)
+    for tx in txs:
+        amounts_by_currency[tx.currency].append(float(from_minor(int(tx.amount or 0), tx.currency)))
+    payload["eda"] = {
+        "transactions_by_currency": {
+            code: _eda_summary(amounts, [row for row in flow_rows if row["currency"] == code], "net")
+            for code, amounts in sorted(amounts_by_currency.items())
+        },
+        "outlier_counts": {
+            f"transaction_amount_{code}": _outlier_count(values)
+            for code, values in sorted(amounts_by_currency.items())
+        },
+    }
+    payload["data_quality"] = _data_quality(
+        {"accounts": accounts, "transactions": txs_filtered, "loans": loan_rows_raw, "installments": installments_raw},
+        {"accounts": accounts, "transactions": txs, "loans": loan_rows, "installments": installments},
+        {
+            "accounts": ("currency", "balance", "status"),
+            "transactions": ("ref", "created_at", "amount", "currency"),
+            "loans": ("currency", "principal", "status"),
+            "installments": ("due_date", "principal", "status"),
+        },
+        [tx.created_at for tx in txs] + [loan.start_date or loan.created_at for loan in loan_rows],
+        start, end, group_by,
+        duplicate_rows=len(duplicate_txs) + len(duplicate_loans) + len(duplicate_installments),
+        outlier_counts=payload["eda"]["outlier_counts"],
+    )
+    return payload
 
 
 def _games_report(
@@ -731,8 +1084,9 @@ def _games_report(
     else:
         brands = sorted(allowed_brands)
 
-    profiles = db.query(GamingProfileDB).all()
-    scores = (
+    profiles_raw = db.query(GamingProfileDB).all()
+    profiles, duplicate_profiles = _dedupe_rows(profiles_raw, lambda profile: profile.user_id)
+    scores_raw = (
         db.query(GameScoreDB)
         .filter(GameScoreDB.brand.in_(brands), GameScoreDB.created_at >= start, GameScoreDB.created_at <= end + " 23:59:59")
         .all()
@@ -740,9 +1094,14 @@ def _games_report(
         else []
     )
     if title_filter:
-        scores = [score for score in scores if score.game_name.casefold() == title_filter.casefold()]
-    libraries = db.query(UserGameDB).filter(UserGameDB.brand.in_(brands)).all() if brands else []
-    projects = db.query(CreatedGameProjectDB).all()
+        scores_raw = [score for score in scores_raw if (score.game_name or "").casefold() == title_filter.casefold()]
+    scores, duplicate_scores = _dedupe_rows(scores_raw, lambda score: score.id)
+    libraries_raw = db.query(UserGameDB).filter(UserGameDB.brand.in_(brands)).all() if brands else []
+    libraries, duplicate_libraries = _dedupe_rows(
+        libraries_raw, lambda entry: (entry.user_id, entry.brand, entry.game_slug)
+    )
+    projects_raw = db.query(CreatedGameProjectDB).all()
+    projects, duplicate_projects = _dedupe_rows(projects_raw, lambda project: project.id)
 
     by_brand = []
     title_counts: Dict[tuple, dict] = defaultdict(
@@ -757,7 +1116,8 @@ def _games_report(
         selected_projects = [
             project for project in projects
             if project.user_id in selected_profile_ids
-            and start <= (project.created_at or "")[:10] <= end
+            and (project_date := _normalized_date(project.created_at))
+            and start <= project_date <= end
         ]
         selected_scores = [score for score in scores if score.brand == selected_brand]
         score_users_by_day: Dict[str, set] = defaultdict(set)
@@ -765,7 +1125,7 @@ def _games_report(
         score_launches_by_month: Counter = Counter()
         for score in selected_scores:
             player = (score.player_name or "").casefold().strip()
-            day = (score.created_at or "")[:10]
+            day = _normalized_date(score.created_at) or ""
             month = day[:7]
             if player:
                 score_users_by_day[day].add(player)
@@ -832,12 +1192,21 @@ def _games_report(
             }
         )
     title_rows.sort(key=lambda row: row["score_submissions"], reverse=True)
+    total_submissions = sum(row["score_submissions"] for row in title_rows)
+    cumulative_title_share = 0.0
+    for row in title_rows:
+        share = row["score_submissions"] / total_submissions * 100 if total_submissions else 0
+        cumulative_title_share += share
+        row["share_pct"] = _money(share)
+        row["cumulative_share_pct"] = _money(cumulative_title_share)
     cohorts = Counter(
-        (profile.created_at or "")[:7]
+        (profile_date[:7])
         for profile in profiles
-        if profile.favorite_studio in brands and start[:7] <= (profile.created_at or "")[:7] <= end[:7]
+        if profile.favorite_studio in brands
+        and (profile_date := _normalized_date(profile.created_at))
+        and start[:7] <= profile_date[:7] <= end[:7]
     )
-    return {
+    payload = {
         "module": "games",
         "from": start,
         "to": end,
@@ -853,6 +1222,28 @@ def _games_report(
             "Registration timestamps are not stored on the shared users table; profile creation is used for cohorts.",
         ],
     }
+    payload["eda"] = {
+        "score_submissions": _eda_summary([score.score for score in scores]),
+        "top_title_share_pct": _money(
+            sum(row["score_submissions"] for row in title_rows[:5]) / total_submissions * 100
+        ) if total_submissions else 0,
+        "outlier_counts": {"score": _outlier_count([score.score for score in scores])},
+    }
+    payload["data_quality"] = _data_quality(
+        {"profiles": profiles_raw, "scores": scores_raw, "library_entries": libraries_raw, "projects": projects_raw},
+        {"profiles": profiles, "scores": scores, "library_entries": libraries, "projects": projects},
+        {
+            "profiles": ("user_id", "favorite_studio", "created_at"),
+            "scores": ("brand", "game_name", "score", "created_at"),
+            "library_entries": ("user_id", "game_slug", "brand"),
+            "projects": ("user_id", "title", "created_at"),
+        },
+        [profile.created_at for profile in profiles] + [score.created_at for score in scores] + [project.created_at for project in projects],
+        start, end, group_by,
+        duplicate_rows=len(duplicate_profiles) + len(duplicate_scores) + len(duplicate_libraries) + len(duplicate_projects),
+        outlier_counts=payload["eda"]["outlier_counts"],
+    )
+    return payload
 
 
 async def _klyntar_report(
@@ -888,15 +1279,16 @@ async def _klyntar_report(
         raise HTTPException(status_code=502, detail="Klyntar service returned invalid JSON")
     if not isinstance(records, list):
         raise HTTPException(status_code=502, detail="Klyntar clearance response must be a list")
-    selected = [
+    selected_raw = [
         item for item in records if isinstance(item, dict)
         and (not status_filter or str(item.get("account_status", "")).casefold() == status_filter.casefold())
         and (not stage_filter or str(item.get("stage", "")).casefold() == stage_filter.casefold())
         and (
             not item.get("created_at")
-            or start <= str(item.get("created_at"))[:10] <= end
+            or (record_date := _normalized_date(item.get("created_at"))) and start <= record_date <= end
         )
     ]
+    selected, duplicate_records = _dedupe_rows(selected_raw, lambda item: item.get("id") or item.get("user_id"))
     statuses = Counter(str(item.get("account_status") or "UNDER_REVIEW") for item in selected)
     stage_counts = Counter()
     for item in selected:
@@ -908,7 +1300,7 @@ async def _klyntar_report(
     ready = sum(1 for item in selected if item.get("account_status") in ("CLEARED", "TESTING_PHASE"))
     flagged = sum(1 for item in selected if item.get("account_status") == "REJECTED")
     stage_rows = [{"stage": key, "count": value} for key, value in sorted(stage_counts.items())]
-    return {
+    payload = {
         "module": "klyntar",
         "from": start,
         "to": end,
@@ -935,6 +1327,19 @@ async def _klyntar_report(
         },
         "records": selected,
     }
+    payload["eda"] = {
+        "submissions": _eda_summary([1 for _ in selected]),
+        "outlier_counts": {},
+    }
+    payload["data_quality"] = _data_quality(
+        {"clearances": selected_raw},
+        {"clearances": selected},
+        {"clearances": ("user_id", "account_status", "requested_role", "created_at")},
+        [item.get("created_at") for item in selected],
+        start, end, group_by,
+        duplicate_rows=len(duplicate_records),
+    )
+    return payload
 
 
 @router.get("/bizmanager")
@@ -954,10 +1359,15 @@ def bizmanager_report(
     start, end = _dates(start, end)
     group_by = _validate_group(group_by)
     current_user = _require_user(user)
-    if kind:
-        return _biz_detail_report(db, current_user, workspace_id, start, end, kind, hide_empty)
-    return _bizmanager_report(
-        db, current_user, workspace_id, start, end, group_by, category, sku, customer_id
+    if kind and kind not in REPORT_TITLES:
+        raise HTTPException(status_code=400, detail="Unknown BizManager report type")
+    return _safe_database_report(
+        db, "bizmanager", start, end, group_by,
+        lambda: _biz_detail_report(db, current_user, workspace_id, start, end, kind, hide_empty)
+        if kind else _bizmanager_report(
+            db, current_user, workspace_id, start, end, group_by, category, sku, customer_id
+        ),
+        kind,
     )
 
 
@@ -973,8 +1383,11 @@ def savannah_report(
     db: Session = Depends(get_db),
 ):
     start, end = _dates(start, end)
-    return _savannah_report(
-        db, _require_user(user), start, end, _validate_group(group_by), account_id, currency, tx_type
+    group_by = _validate_group(group_by)
+    current_user = _require_user(user)
+    return _safe_database_report(
+        db, "savannah", start, end, group_by,
+        lambda: _savannah_report(db, current_user, start, end, group_by, account_id, currency, tx_type),
     )
 
 
@@ -989,8 +1402,11 @@ def games_report(
     db: Session = Depends(get_db),
 ):
     start, end = _dates(start, end)
-    return _games_report(
-        db, _require_user(user), start, end, _validate_group(group_by), brand, title
+    group_by = _validate_group(group_by)
+    current_user = _require_user(user)
+    return _safe_database_report(
+        db, "games", start, end, group_by,
+        lambda: _games_report(db, current_user, start, end, group_by, brand, title),
     )
 
 
@@ -1106,6 +1522,21 @@ def _biz_detail_export_sheets(payload: dict) -> Dict[str, List[dict]]:
     return sheets
 
 
+def _quality_sheet(payload: dict) -> List[dict]:
+    quality = payload.get("data_quality") or {}
+    rows = [
+        {"metric": "raw_rows", "value": quality.get("raw_rows", 0)},
+        {"metric": "cleaned_rows", "value": quality.get("cleaned_rows", 0)},
+        {"metric": "duplicate_rows", "value": quality.get("duplicate_rows", 0)},
+        {"metric": "last_synced_at", "value": quality.get("last_synced_at") or ""},
+        {"metric": "missing_field_counts", "value": json.dumps(quality.get("missing_field_counts", {}), sort_keys=True)},
+        {"metric": "date_coverage_gaps", "value": json.dumps(quality.get("date_coverage_gaps", []))},
+        {"metric": "outlier_counts", "value": json.dumps(quality.get("outlier_counts", {}), sort_keys=True)},
+        {"metric": "warnings", "value": json.dumps(quality.get("warnings", []), ensure_ascii=False)},
+    ]
+    return rows
+
+
 def _safe_export_value(value: Any) -> Any:
     if isinstance(value, (dict, list, tuple)):
         value = json.dumps(value, ensure_ascii=False, sort_keys=True)
@@ -1177,7 +1608,15 @@ def _pdf_bytes(module: str, payload: dict, sheets: Dict[str, List[dict]]) -> byt
     )
     styles = getSampleStyleSheet()
     title = Paragraph(f"{escape(module.title())} Report", styles["Title"])
-    story = [title, Paragraph(f"Period: {escape(payload['from'])} to {escape(payload['to'])}", styles["Normal"]), Spacer(1, 7 * mm)]
+    story = [title, Paragraph(f"Period: {escape(payload['from'])} to {escape(payload['to'])}", styles["Normal"])]
+    quality = payload.get("data_quality") or {}
+    story.extend([
+        Paragraph(
+            f"Data coverage: {int(quality.get('cleaned_rows', 0))} cleaned / {int(quality.get('raw_rows', 0))} raw rows",
+            styles["Normal"],
+        ),
+        Spacer(1, 7 * mm),
+    ])
     for section, rows in sheets.items():
         story.append(Paragraph(escape(section.replace("_", " ")), styles["Heading2"]))
         if not rows:
@@ -1251,19 +1690,26 @@ async def export_report(
         if module == "bizmanager":
             if workspace_id <= 0:
                 raise HTTPException(status_code=400, detail="workspace_id is required for BizManager exports")
-            payload = (
-                _biz_detail_report(db, current_user, workspace_id, start, end, kind, hide_empty)
-                if kind
-                else _bizmanager_report(
+            if kind and kind not in REPORT_TITLES:
+                raise HTTPException(status_code=400, detail="Unknown BizManager report type")
+            payload = _safe_database_report(
+                db, module, start, end, group_by,
+                lambda: _biz_detail_report(db, current_user, workspace_id, start, end, kind, hide_empty)
+                if kind else _bizmanager_report(
                     db, current_user, workspace_id, start, end, group_by, category, sku, customer_id
-                )
+                ),
+                kind,
             )
         elif module == "savannah":
-            payload = _savannah_report(
-                db, current_user, start, end, group_by, account_id, currency, tx_type
+            payload = _safe_database_report(
+                db, module, start, end, group_by,
+                lambda: _savannah_report(db, current_user, start, end, group_by, account_id, currency, tx_type),
             )
         else:
-            payload = _games_report(db, current_user, start, end, group_by, brand, title)
+            payload = _safe_database_report(
+                db, module, start, end, group_by,
+                lambda: _games_report(db, current_user, start, end, group_by, brand, title),
+            )
 
     if output_format == "json":
         data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -1274,6 +1720,8 @@ async def export_report(
             if module == "bizmanager" and kind
             else _export_sheets(module, payload, report)
         )
+        if output_format == "xlsx":
+            sheets["Data Quality"] = _quality_sheet(payload)
         if output_format == "csv":
             data, media_type = _csv_bytes(sheets), "text/csv; charset=utf-8"
         elif output_format == "xlsx":
@@ -1284,5 +1732,8 @@ async def export_report(
     return StreamingResponse(
         iter([data]),
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{quote(filename)}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{quote(filename)}"',
+            "X-Report-Data-Quality": quote(json.dumps(payload.get("data_quality", {}), separators=(",", ":"))),
+        },
     )

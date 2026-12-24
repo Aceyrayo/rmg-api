@@ -14,7 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import Boolean, Column, Float, Integer, String, Text, func
 
-from main import Base, UserDB, audit, engine, get_current_user, get_db, now_str, rate_hit, rate_ok, require_admin, send_email
+from main import Base, UserDB, audit, get_current_user, get_db, now_str, rate_hit, rate_ok, require_admin, send_email
 
 router = APIRouter(prefix="/api/biz", tags=["bizmanager"])
 
@@ -126,8 +126,6 @@ class BizStock(Base):
     ref = Column(String, default="")
     balance = Column(Float)
     created_at = Column(String)
-
-Base.metadata.create_all(bind=engine)
 
 # ------------------------------------------------------------------ helpers
 TRIAL_DAYS, MAX_WORKSPACES = 14, 3

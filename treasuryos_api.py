@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Session
 
-from main import Base, UserDB, audit, engine, get_current_user, get_db, now_str, require_admin
+from main import Base, UserDB, audit, get_current_user, get_db, now_str, require_admin
 
 router = APIRouter(prefix="/api/treasuryos", tags=["TreasuryOS"])
 
@@ -181,9 +181,6 @@ class TreasuryInhouseBankDB(Base):
     balances = Column(Text, default="{}")  # JSON: entity_id -> balance
     last_calculated = Column(String)
     created_at = Column(String)
-
-
-Base.metadata.create_all(bind=engine)
 
 
 # ──────────────────────────────────────────────────────────────────────
